@@ -12,6 +12,7 @@ class MealLog {
   final String foodName;
   final double grams;
   final double? calories; // null = เมนูนี้ยังไม่มีข้อมูลแคลอรี่
+  final String? imageUrl; // ลิงก์รูปอาหารชั่วคราวจาก backend (null = ไม่มีรูป)
 
   MealLog({
     required this.logId,
@@ -20,6 +21,7 @@ class MealLog {
     required this.foodName,
     required this.grams,
     required this.calories,
+    this.imageUrl,
   });
 
   factory MealLog.fromJson(Map<String, dynamic> row) {
@@ -32,6 +34,7 @@ class MealLog {
       foodName: thaiFoodName(food['food_name'] as String?, food['food_name_th']),
       grams: toDouble(row['estimated_weight']) ?? kDefaultPlateGrams,
       calories: (per100 == null || per100 <= 0) ? null : toDouble(row['total_calories']),
+      imageUrl: row['image_url'] as String?,
     );
   }
 }
@@ -266,14 +269,28 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> addMeal({
+  /// บันทึกมื้อ แล้วแนบรูปอาหาร (ถ้ามี)
+  /// คืน false ถ้ามื้อบันทึกแล้วแต่รูปส่งไม่สำเร็จ (มื้อไม่หาย แค่ไม่มีรูป)
+  Future<bool> addMeal({
     required int foodId,
     required String mealType,
     required double grams,
     required bool manualWeight,
+    Uint8List? image,
+    String imageName = 'meal.jpg',
   }) async {
-    await api.createLog(foodId, mealType, grams, manualWeight);
+    final saved = await api.createLog(foodId, mealType, grams, manualWeight);
+    var imageSaved = true;
+    final logId = (saved['log_id'] as num?)?.toInt();
+    if (image != null && logId != null) {
+      try {
+        await api.uploadLogImage(logId, image, imageName);
+      } on ApiException {
+        imageSaved = false;
+      }
+    }
     await refreshToday();
+    return imageSaved;
   }
 
   Future<void> deleteMeal(int logId) async {

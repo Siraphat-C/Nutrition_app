@@ -12,7 +12,8 @@ import '../widgets/common.dart';
 import 'auth_screens.dart';
 import 'dashboard_screen.dart' show kMealColors;
 
-/// ถ่าย/เลือกรูป → ส่ง /api/analyze → ปรับเมนูและน้ำหนัก → บันทึก /api/logs
+/// ถ่าย/เลือกรูป → ส่ง /api/analyze → ตรวจเมนู → บันทึก /api/logs
+/// ปริมาณใช้ 1 จานมาตรฐาน (kDefaultPlateGrams) ไปก่อน จนกว่าโมเดลประมาณน้ำหนักจะเสร็จ
 class ScanScreen extends StatefulWidget {
   final VoidCallback onSaved;
   const ScanScreen({super.key, required this.onSaved});
@@ -24,6 +25,7 @@ class ScanScreen extends StatefulWidget {
 class _ScanScreenState extends State<ScanScreen> {
   final _picker = ImagePicker();
   Uint8List? _image;
+  String _imageName = 'meal.jpg';
   bool _analyzing = false;
   bool _saving = false;
   String? _error;
@@ -37,8 +39,6 @@ class _ScanScreenState extends State<ScanScreen> {
   String? _foodName;
   String? _foodNameTh;
   double? _per100g;
-  double _grams = kDefaultPlateGrams;
-  bool _gramsEdited = false;
   String _meal = mealForNow();
 
   List<Map<String, dynamic>>? _foods;
@@ -50,6 +50,7 @@ class _ScanScreenState extends State<ScanScreen> {
       final bytes = await file.readAsBytes();
       setState(() {
         _image = bytes;
+        _imageName = file.name;
         _error = null;
         _foodId = null;
         _foodName = null;
@@ -59,8 +60,6 @@ class _ScanScreenState extends State<ScanScreen> {
         _issueMessages = const [];
         _candidates = const [];
         _per100g = null;
-        _grams = kDefaultPlateGrams;
-        _gramsEdited = false;
         _meal = mealForNow();
       });
       await _analyze(bytes, file.name);
@@ -149,19 +148,24 @@ class _ScanScreenState extends State<ScanScreen> {
     });
   }
 
-  static String _kcalText(double? per100) =>
-      (per100 == null || per100 <= 0) ? 'ยังไม่มีข้อมูลแคลอรี่' : '${fmtInt(per100)} kcal / 100 กรัม';
+  /// แคลอรี่ต่อ 1 จานมาตรฐาน (ใช้ในรายการเลือกเมนูเอง)
+  static String _kcalText(double? per100) => (per100 == null || per100 <= 0)
+      ? 'ยังไม่มีข้อมูลแคลอรี่'
+      : 'ประมาณ ${fmtInt(per100 * kDefaultPlateGrams / 100)} kcal';
 
-  double? get _kcal => (_per100g == null || _per100g! <= 0) ? null : _per100g! * _grams / 100;
+  double? get _kcal => (_per100g == null || _per100g! <= 0) ? null : _per100g! * kDefaultPlateGrams / 100;
 
   Future<void> _save() async {
     final id = _foodId;
     if (id == null) return;
     setState(() => _saving = true);
     try {
-      await AppState.instance.addMeal(foodId: id, mealType: _meal, grams: _grams, manualWeight: _gramsEdited);
+      final imageSaved = await AppState.instance.addMeal(
+          foodId: id, mealType: _meal, grams: kDefaultPlateGrams, manualWeight: false,
+          image: _image, imageName: _imageName);
       if (!mounted) return;
-      showSnack(context, 'บันทึก${thaiFoodName(_foodName, _foodNameTh)} ใน${kMealThai[_meal]}แล้ว');
+      showSnack(context, 'บันทึก${thaiFoodName(_foodName, _foodNameTh)} ใน${kMealThai[_meal]}แล้ว'
+          '${imageSaved ? '' : ' (แต่บันทึกรูปไม่สำเร็จ)'}');
       setState(() {
         _image = null;
         _foodId = null;
@@ -222,8 +226,6 @@ class _ScanScreenState extends State<ScanScreen> {
           const SizedBox(height: 14),
           _resultCard(),
           const SizedBox(height: 12),
-          _portionCard(),
-          const SizedBox(height: 12),
           _mealCard(),
           const SizedBox(height: 16),
           FilledButton(
@@ -233,7 +235,7 @@ class _ScanScreenState extends State<ScanScreen> {
                 : Text(_kcal == null ? 'บันทึกมื้อนี้' : 'บันทึกมื้อนี้ (${fmtInt(_kcal!)} kcal)'),
           ),
           const SizedBox(height: 8),
-          const Text('ผลจาก AI อาจคลาดเคลื่อน ตรวจสอบเมนูและน้ำหนักก่อนบันทึก',
+          const Text('ผลจาก AI อาจคลาดเคลื่อน ตรวจสอบเมนูก่อนบันทึก',
               textAlign: TextAlign.center, style: TextStyle(fontSize: 12, color: kMuted)),
         ],
       ],
@@ -266,7 +268,8 @@ class _ScanScreenState extends State<ScanScreen> {
             ],
           ),
           const SizedBox(height: 4),
-          Text(_kcalText(_per100g), style: const TextStyle(fontSize: 13, color: kMuted)),
+          Text(_kcal == null ? 'ยังไม่มีข้อมูลแคลอรี่' : 'ประมาณ ${fmtInt(_kcal!)} kcal',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: _kcal == null ? kMuted : kGreenText)),
           if (low) ...[
             const SizedBox(height: 10),
             const Text('AI ไม่ค่อยแน่ใจ ตรวจดูว่าเมนูถูกไหม',
@@ -307,62 +310,6 @@ class _ScanScreenState extends State<ScanScreen> {
             label: const Text('ไม่ใช่เมนูนี้? เลือกเมนูอื่น',
                 style: TextStyle(color: kGreenText, fontWeight: FontWeight.w700)),
           ),
-        ],
-      ),
-    );
-  }
-
-  Widget _portionCard() {
-    final kcal = _kcal;
-    return AppCard(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const SectionHeader('ปริมาณอาหาร'),
-          const SizedBox(height: 4),
-          Row(
-            children: [
-              IconButton.filledTonal(
-                tooltip: 'ลด 10 กรัม',
-                onPressed: _grams > 50 ? () => setState(() {
-                  _grams -= 10;
-                  _gramsEdited = true;
-                }) : null,
-                icon: const Icon(Icons.remove),
-              ),
-              Expanded(
-                child: Column(
-                  children: [
-                    Text('${fmtInt(_grams)} กรัม',
-                        style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w800, color: kInk)),
-                    Text(kcal == null ? 'ยังไม่มีข้อมูลแคลอรี่' : '= ${fmtInt(kcal)} kcal',
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kcal == null ? kMuted : kGreenText)),
-                  ],
-                ),
-              ),
-              IconButton.filledTonal(
-                tooltip: 'เพิ่ม 10 กรัม',
-                onPressed: _grams < 1000 ? () => setState(() {
-                  _grams += 10;
-                  _gramsEdited = true;
-                }) : null,
-                icon: const Icon(Icons.add),
-              ),
-            ],
-          ),
-          Slider(
-            value: _grams.clamp(50, 1000).toDouble(),
-            min: 50,
-            max: 1000,
-            divisions: 95,
-            label: '${fmtInt(_grams)} ก.',
-            activeColor: kGreenDark,
-            onChanged: (v) => setState(() {
-              _grams = v.roundToDouble();
-              _gramsEdited = true;
-            }),
-          ),
-          const Text('1 จานทั่วไปประมาณ 250–350 กรัม', style: TextStyle(fontSize: 12, color: kMuted)),
         ],
       ),
     );
