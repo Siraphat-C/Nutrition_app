@@ -269,3 +269,35 @@ def test_today_low_energy_threshold_and_clears_after_eating():
     r = build_alerts(two_meals(TODAY, 1200), [], 2535, 1800, "male", "maintain", TODAY, TZ, {TODAY: 600.0},
                      weight_kg=70, height_cm=175)
     assert "today_low_energy" not in codes(r)
+
+
+def test_weight_gain_before_goal_change_is_not_against_new_goal():
+    # เพิ่มน้ำหนักจนถึงเป้า (60 -> 64 ใน 7 วัน) แล้วเปลี่ยนเป็นรักษาน้ำหนัก
+    changed = at(TODAY - timedelta(days=7), 18)
+    weights = [(at(TODAY - timedelta(days=14)), 60.0), (at(TODAY - timedelta(days=7)), 64.0),
+               (at(TODAY), 64.2)]
+    assert "weight_gain_fast" in codes(build_alerts([], weights, 1650, 1400, "female", "maintain", TODAY, TZ))
+    r = build_alerts([], weights, 1650, 1400, "female", "maintain", TODAY, TZ, goal_set_at=changed)
+    assert "weight_gain_fast" not in codes(r)
+    # หลังเปลี่ยนเป้ายังขึ้นเร็วอยู่ = เตือนตามปกติ
+    weights[-1] = (at(TODAY), 65.5)
+    r = build_alerts([], weights, 1650, 1400, "female", "maintain", TODAY, TZ, goal_set_at=changed)
+    assert "weight_gain_fast" in codes(r)
+
+
+def test_weight_rate_since_goal_change_needs_span():
+    changed = at(TODAY - timedelta(days=2), 18)
+    weights = [(at(TODAY - timedelta(days=14)), 60.0), (at(TODAY - timedelta(days=3)), 64.0),
+               (at(TODAY), 64.5)]
+    assert weight_rate_per_week(weights, TODAY, TZ, since=changed) is None   # ห่างกันแค่ 3 วัน
+    r = build_alerts([], weights, 1650, 1400, "female", "maintain", TODAY, TZ, goal_set_at=changed)
+    assert "weight_gain_fast" not in codes(r)
+
+
+def test_fast_loss_still_warned_after_goal_change():
+    # ลดเร็วช่วงก่อนเปลี่ยนเป้า ก็ยังต้องเตือน (เรื่องความปลอดภัย)
+    changed = at(TODAY - timedelta(days=1), 18)
+    weights = [(at(TODAY - timedelta(days=14)), 70.0), (at(TODAY - timedelta(days=1)), 66.0),
+               (at(TODAY), 66.0)]
+    r = build_alerts([], weights, 1650, 1500, "male", "maintain", TODAY, TZ, goal_set_at=changed)
+    assert "weight_loss_too_fast" in codes(r)
