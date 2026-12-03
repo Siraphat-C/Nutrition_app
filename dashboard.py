@@ -252,23 +252,26 @@ def build_alerts(meals: list[Meal], weights: list[tuple[datetime, float]], goal:
 
     ffm = fat_free_mass(gender, weight_kg, height_cm)
     today_burned = burned.get(today, 0.0)
+    # วันนี้ A: ออกกำลังกายตั้งแต่ 500 kcal แล้วกินยังไม่พอ ⇒ ต้องกินอีกเท่าไร
+    short = 0.0
+    if ffm and today_burned >= TODAY_EA_MIN_BURNED:
+        short = min_net_calories(ffm, goal) - (eaten.get(today, 0.0) - today_burned)
     # วันนี้ C: เผาผลาญจากการออกกำลังกายมากกว่าเป้าแคลทั้งวัน (มักเป็นบันทึกผิด หรือหนักเกินไปจริง)
+    # เป็นเรื่องเดียวกับ A จึงรวมเป็นการ์ดเดียว (ใส่ "ต้องกินอีก" ไว้ในการ์ดนี้ ไม่ขึ้นการ์ด A ซ้ำ)
     if today_burned > goal:
+        eat_more = f"ต้องกินอีกอย่างน้อย {short:,.0f} kcal ให้ร่างกายมีพลังงานพอ · " if short > 0 else ""
         alerts.append(_alert(
             "danger", "today_exercise_extreme",
             f"วันนี้ออกกำลังกายเผาผลาญ {today_burned:,.0f} kcal มากกว่าพลังงานที่ควรได้ทั้งวัน ({goal:,.0f} kcal)",
-            "ตรวจว่าบันทึกเวลาถูกไหม ถ้าถูก ให้ร่างกายได้พักและกินให้พอ "
+            f"{eat_more}ตรวจว่าบันทึกเวลาถูกไหม · "
             "ถ้าเวียนหัว เจ็บหน้าอก หรือหายใจไม่ทัน ให้หยุดและพบแพทย์",
         ))
-    # วันนี้ A: ออกกำลังกายตั้งแต่ 500 kcal แล้วกินยังไม่พอ (บอกว่าต้องกินอีกเท่าไร)
-    if ffm and today_burned >= TODAY_EA_MIN_BURNED:
-        short = min_net_calories(ffm, goal) - (eaten.get(today, 0.0) - today_burned)
-        if short > 0:
-            alerts.append(_alert(
-                "warning", "today_low_energy",
-                f"วันนี้ออกกำลังกายเผาผลาญ {today_burned:,.0f} kcal ต้องกินอีกอย่างน้อย {short:,.0f} kcal",
-                "ให้ร่างกายมีพลังงานพอซ่อมแซมกล้ามเนื้อและทำงานปกติ กินแล้วการแจ้งเตือนนี้จะหายไปเอง",
-            ))
+    elif short > 0:
+        alerts.append(_alert(
+            "warning", "today_low_energy",
+            f"วันนี้ออกกำลังกายเผาผลาญ {today_burned:,.0f} kcal ต้องกินอีกอย่างน้อย {short:,.0f} kcal",
+            "ให้ร่างกายมีพลังงานพอซ่อมแซมกล้ามเนื้อและทำงานปกติ กินแล้วการแจ้งเตือนนี้จะหายไปเอง",
+        ))
 
     low_ea = low_energy_days(meals, burned, window, ffm, goal, tz)
     if len(low_ea) >= LOW_EA_ALERT_DAYS:

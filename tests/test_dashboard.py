@@ -241,16 +241,20 @@ def test_low_energy_skips_people_eating_to_their_diet_plan():
     assert "low_energy_availability" in codes(r)
 
 
-def test_today_exercise_extreme_and_low_energy():
-    # เผา 7,313 kcal วันนี้ ยังไม่ได้กิน, เป้า 2,535 ⇒ แดง (เกินเป้าทั้งวัน) + ส้ม (ต้องกินเพิ่ม)
+def test_today_exercise_extreme_merges_eat_more_into_one_card():
+    # เผา 7,313 kcal วันนี้ ยังไม่ได้กิน, เป้า 2,535 ⇒ การ์ดแดงใบเดียว (ไม่ขึ้นการ์ดส้มซ้ำ)
     r = build_alerts([], [], 2535, 1800, "male", "maintain", TODAY, TZ, {TODAY: 7313.0},
                      weight_kg=70, height_cm=175)
     c = codes(r)
-    assert "today_exercise_extreme" in c and "today_low_energy" in c
-    assert r["alerts"][0]["code"] == "today_exercise_extreme"     # แดงขึ้นก่อน
-    # ต้องกินอีก = เกณฑ์ (min(1,676, 2,281.5) = 1,676) - (0 - 7,313) ≈ 8,989
-    low = next(a for a in r["alerts"] if a["code"] == "today_low_energy")
-    assert "8,989" in low["title"]
+    assert "today_exercise_extreme" in c and "today_low_energy" not in c
+    extreme = next(a for a in r["alerts"] if a["code"] == "today_exercise_extreme")
+    # ต้องกินอีก = เกณฑ์ (min(1,676, 2,281.5) = 1,676) - (0 - 7,313) ≈ 8,989 ย้ายมาอยู่ในการ์ดแดง
+    assert "8,989" in extreme["detail"]
+    # กินพอแล้ว ⇒ การ์ดแดงยังเตือนเรื่องหนักเกิน แต่ไม่มีข้อความให้กินเพิ่ม
+    r = build_alerts(two_meals(TODAY, 4500), [], 2535, 1800, "male", "maintain", TODAY, TZ, {TODAY: 7313.0},
+                     weight_kg=70, height_cm=175)
+    extreme = next(a for a in r["alerts"] if a["code"] == "today_exercise_extreme")
+    assert "ต้องกินอีก" not in extreme["detail"]
 
 
 def test_today_low_energy_threshold_and_clears_after_eating():
