@@ -82,3 +82,18 @@ String? validateUsername(String? v) {
   return null;
 }
 
+/// ระดับความเร็วการลดน้ำหนัก (ใช้เกณฑ์เดียวกับ backend dashboard.py)
+/// - ไม่เกิน 1 กก./สัปดาห์ = ปลอดภัย (CDC, NHS, NICE)
+/// - เกิน 1 กก./สัปดาห์ = เร็วกว่าที่แนะนำ
+/// - เกิน 1.4 กก./สัปดาห์ = อันตราย (NIDDK: เสี่ยงนิ่วในถุงน้ำดี)
+/// ถ้าห่างกันไม่ถึง 7 วัน ให้คิดเหมือนเป็น 1 สัปดาห์ (น้ำหนักแกว่งรายวันจะได้ไม่เตือนผิด)
+const kSafeLossKgPerWeek = 1.0;
+const kDangerLossKgPerWeek = 1.4;
+
+/// ผลการตรวจ: null = ไม่ได้ลด/ปลอดภัย, ไม่งั้นคืน (อันตรายไหม, กก./สัปดาห์)
+(bool danger, double perWeek)? weightLossSpeed(double changeKg, int days) {
+  if (changeKg >= 0) return null;
+  final perWeek = -changeKg / (days < 7 ? 7 : days) * 7;
+  if (perWeek <= kSafeLossKgPerWeek) return null;
+  return (perWeek > kDangerLossKgPerWeek, perWeek);
+}

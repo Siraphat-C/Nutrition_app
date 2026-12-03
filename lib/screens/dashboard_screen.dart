@@ -7,6 +7,7 @@ import '../util.dart';
 import '../widgets/common.dart';
 import 'auth_screens.dart';
 import 'exercise_sheet.dart';
+import 'setup_screen.dart';
 
 /// สีของแต่ละมื้อ ใช้ร่วมกันหลายหน้า
 const Map<String, Color> kMealColors = {
@@ -345,6 +346,10 @@ class _BodyCard extends StatelessWidget {
             const Divider(height: 24, color: Color(0xFFF1F5F9)),
             _TargetProgress.of(app.profile)!,
           ],
+          if (app.profile?['target_reached'] == true && app.profile?['target_weight'] != null) ...[
+            const SizedBox(height: 12),
+            _TargetReachedCard(app: app),
+          ],
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
@@ -368,7 +373,35 @@ class _BodyCard extends StatelessWidget {
   /// อัปเดตน้ำหนักอย่างเดียว (ส่งแค่ weight: เป้าหมายและวันครบกำหนดเดิมไม่เปลี่ยน)
   Future<void> _updateWeight(BuildContext context, double? current) async {
     final saved = await showDialog<bool>(context: context, builder: (_) => _WeightDialog(current: current));
-    if (saved == true && context.mounted) showSnack(context, 'อัปเดตน้ำหนักแล้ว');
+    if (saved != true || !context.mounted) return;
+    // ลดเร็วเกินไปเมื่อเทียบกับครั้งก่อน: เตือนทันที (ไม่ต้องรอดูที่การแจ้งเตือน)
+    final last = AppState.instance.profile?['last_weight_change'];
+    final change = last is Map ? (last['kg'] as num?)?.toDouble() : null;
+    final days = last is Map ? (last['days'] as num?)?.toInt() ?? 0 : 0;
+    final speed = change == null ? null : weightLossSpeed(change, days);
+    if (change == null || speed == null) {
+      showSnack(context, 'อัปเดตน้ำหนักแล้ว');
+      return;
+    }
+    final (danger, perWeek) = speed;
+    final kg = change.abs();
+    final when = days == 0 ? 'ในวันเดียวกัน' : 'ใน $days วัน';
+    await showDialog<void>(
+      context: context,
+      builder: (c) => AlertDialog(
+        icon: Icon(Icons.warning_amber_rounded, color: danger ? kRedText : kOrangeText, size: 36),
+        title: Text(danger ? 'น้ำหนักลดเร็วเกินไป' : 'น้ำหนักลดเร็วกว่าที่แนะนำ'),
+        content: Text(
+          'ลดลง ${fmtKg(kg)} กก. $when '
+          '(เท่ากับประมาณ ${perWeek.toStringAsFixed(1)} กก./สัปดาห์)\n\n'
+          '${danger ? 'ลดเกิน 1.4 กก./สัปดาห์ เสี่ยงนิ่วในถุงน้ำดี เสียกล้ามเนื้อ และขาดสารอาหาร '
+              'กินให้ถึงเป้าแคลอรี่ทุกวัน ถ้ายังลดเร็วแบบนี้ควรปรึกษาแพทย์' : 'ไม่ควรลดเกิน 1 กก./สัปดาห์ ลองกินให้ใกล้เป้าแคลอรี่มากขึ้น'}\n\n'
+          'ถ้าใส่น้ำหนักผิด กดอัปเดตน้ำหนักใหม่ได้',
+          style: const TextStyle(height: 1.5),
+        ),
+        actions: [FilledButton(onPressed: () => Navigator.pop(c), child: const Text('เข้าใจแล้ว'))],
+      ),
+    );
   }
 }
 
@@ -441,7 +474,11 @@ class _TargetProgress extends StatelessWidget {
   final double behind;
   final bool reached;
   final int daysLeft;
+  final double? lastKg;    // น้ำหนักครั้งล่าสุดเทียบครั้งก่อน (จาก weight_logs)
+  final int? lastDays;
   const _TargetProgress({
+    this.lastKg,
+    this.lastDays,
     required this.start,
     required this.now,
     required this.target,
@@ -459,7 +496,10 @@ class _TargetProgress extends StatelessWidget {
     final now = (profile?['weight'] as num?)?.toDouble();
     final days = (profile?['target_days_left'] as num?)?.toInt();
     if (p is! Map || target == null || now == null || days == null) return null;
+    final last = profile?['last_weight_change'];
     return _TargetProgress(
+      lastKg: last is Map ? (last['kg'] as num?)?.toDouble() : null,
+      lastDays: last is Map ? (last['days'] as num?)?.toInt() : null,
       start: (p['start_weight'] as num).toDouble(),
       now: now,
       target: target,
@@ -481,7 +521,9 @@ class _TargetProgress extends StatelessWidget {
             ? ('น้ำหนัก${verb == 'ลด' ? 'ขึ้น' : 'ลง'}สวนทางเป้า ${fmtKg(-done)} กก.', kRedText)
             : behind >= 0.5
                 ? ('ช้ากว่าแผน ${fmtKg(behind)} กก. ลองกินให้ตรงเป้าแคลอรี่', kOrangeText)
-                : behind <= -0.5
+                : behind <= -1.5   // เกณฑ์เดียวกับคำเตือนอันตรายของ backend (FAST_AHEAD_OF_PLAN_KG)
+                    ? ('$verbเร็วกว่าแผน ${fmtKg(-behind)} กก. เร็วเกินไป กินให้ถึงเป้าแคลอรี่', kRedText)
+                    : behind <= -0.5
                     ? ('เร็วกว่าแผน ${fmtKg(-behind)} กก.', kGreenText)
                     : ('เป็นไปตามแผน', kGreenText);
     return Column(
@@ -513,9 +555,129 @@ class _TargetProgress extends StatelessWidget {
         const SizedBox(height: 2),
         Text('เริ่ม ${fmtKg(start)} → ตอนนี้ ${fmtKg(now)} → เป้า ${fmtKg(target)} กก.',
             style: const TextStyle(fontSize: 13, color: kMuted)),
+        if (lastKg != null) ...[
+          const SizedBox(height: 2),
+          Text(_lastChangeText(), style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _lastChangeColor())),
+        ],
         const SizedBox(height: 2),
         Text(status, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: color)),
       ],
+    );
+  }
+
+  /// "ครั้งล่าสุด −0.8 กก. เทียบกับ 3 วันก่อน"
+  String _lastChangeText() {
+    final kg = lastKg!;
+    final when = lastDays == null || lastDays == 0 ? 'ครั้งก่อนวันเดียวกัน' : '$lastDays วันก่อน';
+    if (kg.abs() < 0.05) return 'ครั้งล่าสุด น้ำหนักเท่าเดิม เทียบกับ$when';
+    final towardTarget = target < start ? kg < 0 : kg > 0;
+    final warn = towardTarget && _lastChangeTooFast ? ' (เร็วเกินไป)' : '';
+    return 'ครั้งล่าสุด ${kg < 0 ? '−' : '+'}${fmtKg(kg.abs())} กก. เทียบกับ$when$warn';
+  }
+
+  /// ไปทางเป้า = เขียว, สวนทางเป้า = ส้ม, ไปทางเป้าแต่เร็วเกิน 1 กก./สัปดาห์ = แดง
+  Color _lastChangeColor() {
+    final kg = lastKg!;
+    if (kg.abs() < 0.05) return kMuted;
+    final towardTarget = target < start ? kg < 0 : kg > 0;
+    if (!towardTarget) return kOrangeText;
+    return _lastChangeTooFast ? kRedText : kGreenText;
+  }
+
+  /// ลด: ใช้เกณฑ์เดียวกับคำเตือนตอนอัปเดตน้ำหนัก (เกิน 1 กก./สัปดาห์)
+  /// เพิ่ม: เกิน 1 กก./สัปดาห์ เหมือนกัน (เพดานเพิ่มน้ำหนักของแอป)
+  bool get _lastChangeTooFast {
+    final kg = lastKg!;
+    final days = lastDays ?? 0;
+    return weightLossSpeed(kg < 0 ? kg : -kg, days) != null;
+  }
+}
+
+/// ถึง/เลยน้ำหนักเป้าหมายแล้ว: ให้เลือก "รักษาน้ำหนัก" (ยกเลิกแผนเดิม) หรือ "ตั้งเป้าใหม่"
+/// ระหว่างยังไม่เลือก backend ใช้แคลแบบรักษาน้ำหนักให้อยู่แล้ว
+class _TargetReachedCard extends StatefulWidget {
+  final AppState app;
+  const _TargetReachedCard({required this.app});
+
+  @override
+  State<_TargetReachedCard> createState() => _TargetReachedCardState();
+}
+
+class _TargetReachedCardState extends State<_TargetReachedCard> {
+  bool _busy = false;
+
+  Future<void> _maintain() async {
+    setState(() => _busy = true);
+    try {
+      // เปลี่ยนเป้าหมาย = backend ล้างน้ำหนักเป้าหมายเดิมให้
+      await AppState.instance.saveProfile({'goal': 'maintain'});
+      if (mounted) showSnack(context, 'เปลี่ยนเป็นรักษาน้ำหนักแล้ว');
+    } catch (e) {
+      if (mounted) showSnack(context, '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.app.profile ?? {};
+    final now = (p['weight'] as num).toDouble();
+    final target = (p['target_weight'] as num).toDouble();
+    final losing = p['goal'] == 'lose';
+    final past = losing ? target - now : now - target;   // เลยเป้าไปกี่กิโล
+    final canMaintain = allowedGoalsForBmi(widget.app.bmi).contains('maintain');
+    final overshoot = past > 0.5;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: overshoot ? const Color(0xFFFFF7ED) : kGreenBg,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            overshoot
+                ? 'น้ำหนัก${losing ? 'ต่ำ' : 'เกิน'}กว่าเป้าแล้ว ${fmtKg(past)} กก.'
+                : 'ถึงเป้าแล้ว 🎉',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: overshoot ? kOrangeText : kGreenText),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            overshoot
+                ? 'ไม่ต้อง${losing ? 'ลด' : 'เพิ่ม'}ต่อแล้ว ตอนนี้แอปตั้งแคลอรี่ให้พอดีกับที่ร่างกายใช้ เลือกว่าจะทำอะไรต่อ'
+                : 'ตอนนี้แอปตั้งแคลอรี่ให้พอดีกับที่ร่างกายใช้ เลือกว่าจะทำอะไรต่อ',
+            style: const TextStyle(fontSize: 13, color: kInk, height: 1.4),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              if (canMaintain) ...[
+                Expanded(
+                  child: FilledButton(
+                    onPressed: _busy ? null : _maintain,
+                    child: const Text('รักษาน้ำหนัก'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+              ],
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: _busy
+                      ? null
+                      : () => Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (_) => const SetupScreen(editing: true)),
+                          ),
+                  child: const Text('ตั้งเป้าใหม่'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }

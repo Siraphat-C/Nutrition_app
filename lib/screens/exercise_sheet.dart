@@ -210,21 +210,55 @@ class _ExerciseSheetState extends State<_ExerciseSheet> {
 
   double? get _weight => toDouble(AppState.instance.profile?['weight']);
 
-  /// kcal = MET x น้ำหนัก (กก.) x ชั่วโมง (สูตรเดียวกับ backend)
+  /// kcal ที่ใช้เพิ่มจากตอนพัก = (MET - 1) x น้ำหนัก (กก.) x ชั่วโมง (สูตรเดียวกับ backend exercise.py)
   double? get _estimate {
     final a = _selected, m = _mins, w = _weight;
     if (a == null || m == null || w == null) return null;
-    return a.met * w * m / 60;
+    return (a.met - 1) * w * m / 60;
+  }
+
+  /// ครั้งเดียวนานเกิน 3 ชั่วโมง: ถามยืนยันก่อน (กันพิมพ์ผิด เช่น 900 แทน 90) ไม่ใช่เกณฑ์สุขภาพ
+  static const _confirmOverMinutes = 180;
+
+  Future<bool> _confirmLong(int m) async {
+    final h = m ~/ 60, rest = m % 60;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('ใช้เวลานานจริงไหม?'),
+        content: Text('ออกกำลังกาย $m นาที ($h ชั่วโมง${rest > 0 ? ' $rest นาที' : ''}) ในครั้งเดียว'
+            '\nถ้าพิมพ์ผิด กด "แก้ไข" แล้วใส่ใหม่'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('แก้ไข')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('ใช่ บันทึกเลย')),
+        ],
+      ),
+    );
+    return ok == true;
   }
 
   Future<void> _save() async {
     final a = _selected, m = _mins;
     if (a == null || m == null) return;
+    if (m > _confirmOverMinutes && !await _confirmLong(m)) return;
+    if (!mounted) return;
     setState(() => _saving = true);
     try {
-      await AppState.instance.addExercise(a.key, m);
+      final app = AppState.instance;
+      await app.addExercise(a.key, m);
       if (!mounted) return;
-      showSnack(context, 'บันทึก${a.name} $m นาทีแล้ว');
+      // บอกว่าวันนี้เผาผลาญรวมเท่าไร และยังกินได้อีกเท่าไรให้ถึงเป้า (เป้าเทียบกับแคลสุทธิ = กิน - เผาผลาญ)
+      final goal = app.dailyGoal;
+      final burned = app.todayBurned;
+      final left = goal == null ? null : goal - (app.todayCalories - burned);
+      showSnack(
+        context,
+        left == null
+            ? 'บันทึก${a.name} $m นาทีแล้ว'
+            : left > 0
+                ? 'วันนี้เผาผลาญรวม ${fmtInt(burned)} kcal · ยังกินได้อีก ${fmtInt(left)} kcal ให้ถึงเป้า'
+                : 'วันนี้เผาผลาญรวม ${fmtInt(burned)} kcal · กินถึงเป้าแล้ว',
+      );
       Navigator.of(context).pop();
     } catch (e) {
       if (mounted) showApiError(context, e);
@@ -302,7 +336,7 @@ class _ExerciseSheetState extends State<_ExerciseSheet> {
             ),
           ),
           const SizedBox(height: 6),
-          const Text('คำนวณจาก MET x น้ำหนักตัว x เวลา (ค่า MET จาก Compendium of Physical Activities 2024)',
+          const Text('คำนวณจาก (MET − 1) x น้ำหนักตัว x เวลา นับเฉพาะพลังงานที่ใช้เพิ่มจากตอนพัก (ค่า MET จาก Compendium of Physical Activities 2024)',
               style: TextStyle(fontSize: 11, color: kMuted)),
           const SizedBox(height: 16),
           FilledButton(

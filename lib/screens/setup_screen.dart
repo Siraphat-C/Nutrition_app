@@ -13,11 +13,11 @@ import 'auth_screens.dart';
 /// นับเฉพาะกิจกรรมในชีวิตประจำวัน ไม่รวมการออกกำลังกาย
 /// (การออกกำลังกายนับจากที่ผู้ใช้บันทึกเอง จะได้ไม่นับซ้ำสองครั้ง)
 const _activities = [
-  (1, 'นั่งเป็นหลัก', 'ทำงานโต๊ะ เรียน แทบไม่ได้เดิน'),
-  (2, 'ยืนหรือเดินบ้าง', 'นั่งเป็นส่วนใหญ่ มีเดินไปมาบ้าง'),
-  (3, 'ยืนหรือเดินเกือบทั้งวัน', 'เช่น ครู พนักงานขาย พยาบาล'),
-  (4, 'งานใช้แรง', 'เช่น ยกของ งานก่อสร้างเบา'),
-  (5, 'งานใช้แรงหนัก', 'เช่น แบกหาม งานเกษตร ทั้งวัน'),
+  (1, 'นั่งเป็นหลัก'),
+  (2, 'ยืนหรือเดินบ้าง'),
+  (3, 'ยืนหรือเดินเกือบทั้งวัน'),
+  (4, 'งานใช้แรง'),
+  (5, 'งานใช้แรงหนัก'),
 ];
 
 const _goals = [
@@ -38,13 +38,16 @@ class SetupScreen extends StatefulWidget {
 class _SetupScreenState extends State<SetupScreen> {
   final _weight = TextEditingController();
   final _height = TextEditingController();
-  // น้ำหนักเป้าหมาย + ภายในกี่สัปดาห์ (ไม่บังคับ ไม่ใส่ = ลด 500 / เพิ่ม 300 kcal ต่อวันตามเดิม)
-  final _target = TextEditingController();
-  final _weeks = TextEditingController();
-  bool _targetDirty = false;   // ผู้ใช้แก้ตัวเลขเป้าหมายจริง (แค่แตะช่องไม่นับ)
+  // น้ำหนักเป้าหมาย (พิมพ์เอง) + ภายในกี่สัปดาห์ (วงล้อ) ไม่ตั้ง = ลด 500 / เพิ่ม 300 kcal ต่อวัน
+  double? _targetKg;
+  final _targetCtrl = TextEditingController();
+  String _targetText = '';   // ค่าที่โค้ดใส่เอง ไม่นับเป็นการพิมพ์ของผู้ใช้
+  int _weeks = 1;
+  bool _targetDirty = false;   // ผู้ใช้เปลี่ยนเป้าหมายจากที่บันทึกไว้
   bool _hadTarget = false;
-  String _initTarget = '', _initWeeks = '', _initGoal = 'maintain';
-  String _lastTarget = '', _lastWeeks = '';
+  double? _initTargetKg;
+  int _initWeeks = 1;
+  String _initGoal = 'maintain';
   String? _previewError;
   String? _gender;
   DateTime? _birthDate;
@@ -68,17 +71,17 @@ class _SetupScreenState extends State<SetupScreen> {
     _goal = (p['goal'] as String?) ?? 'maintain';
     if (p['target_active'] == true && p['target_weight'] != null) {
       _hadTarget = true;
-      _target.text = _trim('${p['target_weight']}');
+      _targetKg = (p['target_weight'] as num).toDouble();
+      _setTargetText(fmtKg(_targetKg!));
       final days = (p['target_days_left'] as num?)?.toInt() ?? 0;
-      _weeks.text = '${(days / 7).ceil().clamp(1, 104)}';
+      _weeks = (days / 7).ceil().clamp(1, 104);
     }
-    _initTarget = _lastTarget = _target.text;
-    _initWeeks = _lastWeeks = _weeks.text;
+    _initTargetKg = _targetKg;
+    _initWeeks = _weeks;
     _initGoal = _goal;
     _weight.addListener(_schedulePreview);
     _height.addListener(_schedulePreview);
-    _target.addListener(_onTargetEdited);
-    _weeks.addListener(_onTargetEdited);
+    _targetCtrl.addListener(_onTargetTyped);
     WidgetsBinding.instance.addPostFrameCallback((_) => _schedulePreview());
   }
 
@@ -87,8 +90,7 @@ class _SetupScreenState extends State<SetupScreen> {
     _debounce?.cancel();
     _weight.dispose();
     _height.dispose();
-    _target.dispose();
-    _weeks.dispose();
+    _targetCtrl.dispose();
     super.dispose();
   }
 
@@ -104,28 +106,34 @@ class _SetupScreenState extends State<SetupScreen> {
     return null;
   }
 
-  void _onTargetEdited() {
-    // controller แจ้งทุกครั้งที่เลื่อนเคอร์เซอร์ด้วย จึงนับเฉพาะตอนตัวเลขเปลี่ยน
-    if (_target.text == _lastTarget && _weeks.text == _lastWeeks) return;
-    _lastTarget = _target.text;
-    _lastWeeks = _weeks.text;
-    _targetDirty = _target.text != _initTarget || _weeks.text != _initWeeks;
-    _schedulePreview();
-  }
-
-  /// เปลี่ยนเป้าหมาย: ล้างน้ำหนักเป้าหมายเดิม (เป้าลดน้ำหนักใช้กับเพิ่มน้ำหนักไม่ได้)
+  /// เปลี่ยนเป้าหมาย (ลด/รักษา/เพิ่ม): ยกเลิกน้ำหนักเป้าหมายเดิม (เป้าลดใช้กับเพิ่มน้ำหนักไม่ได้)
   void _setGoal(String goal) {
     if (goal == _goal) return;
     _goal = goal;
-    if (_target.text.isNotEmpty || _weeks.text.isNotEmpty) {
-      _target.clear();
-      _weeks.clear();
-    }
+    _targetKg = null;
+    _setTargetText('');
+    _updateDirty();
   }
 
-  double? get _t => double.tryParse(_target.text.trim());
-  int? get _wk => int.tryParse(_weeks.text.trim());
-  bool get _targetEmpty => _target.text.trim().isEmpty && _weeks.text.trim().isEmpty;
+  /// ช่องน้ำหนักเป้าหมายไม่บังคับ: เว้นว่าง = ไม่ตั้งเป้า
+  bool get _useTarget => _targetCtrl.text.trim().isNotEmpty;
+
+  void _setTargetText(String text) {
+    _targetText = text;
+    _targetCtrl.text = text;
+  }
+
+  void _onTargetTyped() {
+    // controller แจ้งตอนเลื่อนเคอร์เซอร์ด้วย จึงนับเฉพาะตอนตัวเลขเปลี่ยน
+    if (_targetCtrl.text == _targetText) return;
+    _targetText = _targetCtrl.text;
+    _targetKg = double.tryParse(_targetText.trim());
+    _schedulePreview();
+  }
+
+  void _updateDirty() {
+    _targetDirty = !(_useTarget == _hadTarget && _targetKg == _initTargetKg && _weeks == _initWeeks);
+  }
 
   /// ช่วงน้ำหนักเป้าหมายที่ตั้งได้: ลดได้ไม่ต่ำกว่า BMI 18.5, เพิ่มได้ไม่ถึง BMI 23 (ตรงกับ backend)
   (double, double)? get _targetRange {
@@ -135,37 +143,46 @@ class _SetupScreenState extends State<SetupScreen> {
     return ((18.5 * m2 * 10).ceil() / 10, ((23 * m2 - 0.01) * 10).floor() / 10);
   }
 
-  /// จำนวนสัปดาห์น้อยสุด (เปลี่ยนน้ำหนักได้ไม่เกิน 1 กก./สัปดาห์)
-  int? get _minWeeks {
-    final w = _w, t = _t;
-    if (w == null || t == null) return null;
-    final diff = ((t - w).abs() * 100).round() / 100;
-    return diff <= 0 ? 1 : diff.ceil();
-  }
-
   String? get _targetError {
-    // ตรวจเฉพาะตอนผู้ใช้แก้ เป้าเดิมที่ทำช้ากว่าแผนต้องไม่ทำให้บันทึกข้อมูลอื่นไม่ได้
-    if (!_targetDirty || _goal == 'maintain' || _targetEmpty) return null;
-    final w = _w, t = _t, wk = _wk, range = _targetRange;
-    if (t == null || wk == null) return 'ใส่ทั้งน้ำหนักเป้าหมายและจำนวนสัปดาห์';
-    if (w == null || range == null) return null;
-    if (wk < 1 || wk > 104) return 'ระยะเวลา 1–104 สัปดาห์';
+    if (!_useTarget || _goal == 'maintain') return null;
+    final t = _targetKg, w = _w, range = _targetRange;
+    if (_targetCtrl.text.trim().isEmpty) return 'ใส่น้ำหนักเป้าหมาย';
+    if (t == null) return 'ใส่เป็นตัวเลข เช่น 65 หรือ 64.5';
+    if (w == null || range == null || _untouchedOldTarget) return null;
     if (_goal == 'lose') {
-      if (t >= w) return 'น้ำหนักเป้าหมายต้องน้อยกว่าตอนนี้ (${_trim('$w')} กก.)';
-      if (t < range.$1) return 'ต่ำสุด ${range.$1} กก. (BMI 18.5) ต่ำกว่านี้ผอมเกินไป';
+      if (t >= w) return 'ต้องน้อยกว่าน้ำหนักตอนนี้ (${fmtKg(w)} กก.)';
+      if (t < range.$1) return 'ต่ำสุด ${fmtKg(range.$1)} กก. (BMI 18.5) ต่ำกว่านี้ผอมเกินไป';
     } else {
-      if (t <= w) return 'น้ำหนักเป้าหมายต้องมากกว่าตอนนี้ (${_trim('$w')} กก.)';
-      if (t > range.$2) return 'สูงสุด ${range.$2} กก. (BMI ต่ำกว่า 23)';
+      if (t <= w) return 'ต้องมากกว่าน้ำหนักตอนนี้ (${fmtKg(w)} กก.)';
+      if (t > range.$2) return 'สูงสุด ${fmtKg(range.$2)} กก. (BMI ต่ำกว่า 23)';
     }
-    final need = _minWeeks ?? 1;
-    if (wk < need) return 'เร็วเกินไป ต้องใช้อย่างน้อย $need สัปดาห์ (ไม่เกิน 1 กก./สัปดาห์)';
     return null;
   }
 
-  bool get _hasValidTarget => _targetDirty && _goal != 'maintain' && !_targetEmpty && _targetError == null;
+  /// จำนวนสัปดาห์น้อยสุด (เปลี่ยนน้ำหนักได้ไม่เกิน 1 กก./สัปดาห์)
+  int _minWeeksFor(double target) {
+    final w = _w ?? target;
+    final diff = ((target - w).abs() * 100).round() / 100;
+    return diff <= 0 ? 1 : diff.ceil().clamp(1, 104);
+  }
+
+  /// ดันจำนวนสัปดาห์ให้ไม่ต่ำกว่าขั้นต่ำของน้ำหนักเป้าหมายที่ใส่
+  void _normalizeTarget() {
+    // เป้าเดิมที่ยังไม่แตะ (แม้จะช้ากว่าแผน) ไม่ดันจำนวนสัปดาห์ วันครบกำหนดจะได้ไม่เลื่อน
+    if (_targetKg != null && _targetError == null && !_untouchedOldTarget) {
+      final need = _minWeeksFor(_targetKg!);
+      if (_weeks < need) _weeks = need;
+    }
+    _updateDirty();
+  }
+
+  bool get _untouchedOldTarget =>
+      _hadTarget && _useTarget && _targetKg == _initTargetKg && _weeks == _initWeeks;
+
+  bool get _hasValidTarget => _useTarget && _targetKg != null && _goal != 'maintain' && _targetError == null;
 
   /// เป้าเดิมที่ยังใช้อยู่และผู้ใช้ไม่ได้แก้
-  bool get _keepTarget => _hadTarget && !_targetDirty && _goal == _initGoal;
+  bool get _keepTarget => _hadTarget && !_targetDirty && _useTarget && _goal == _initGoal;
 
   String? get _heightError {
     final h = _h;
@@ -192,7 +209,7 @@ class _SetupScreenState extends State<SetupScreen> {
         'height': _h,
         'activity_level': _activity,
         'goal': _goal,
-        if (_hasValidTarget) ...{'target_weight': _t, 'target_weeks': _wk},
+        if (_hasValidTarget && _targetDirty) ...{'target_weight': _targetKg, 'target_weeks': _weeks},
         if (_keepTarget) 'keep_target': true,
       };
 
@@ -223,6 +240,7 @@ class _SetupScreenState extends State<SetupScreen> {
     if (!allowed.contains(_goal)) {
       _setGoal(allowed.contains('maintain') ? 'maintain' : allowed.first);
     }
+    _normalizeTarget();
     setState(() {});
     _debounce?.cancel();
     if (!_complete) {
@@ -401,7 +419,6 @@ class _SetupScreenState extends State<SetupScreen> {
             for (final a in _activities) ...[
               _OptionRow(
                 title: a.$2,
-                subtitle: a.$3,
                 selected: _activity == a.$1,
                 onTap: () {
                   _activity = a.$1;
@@ -441,42 +458,14 @@ class _SetupScreenState extends State<SetupScreen> {
                 style: const TextStyle(fontSize: 12, color: kMuted, height: 1.4),
               ),
             ],
-            if (_goal != 'maintain') ...[
-              const SizedBox(height: 18),
-              _Label(_goal == 'lose' ? 'อยากลดเหลือกี่กิโล (ไม่บังคับ)' : 'อยากเพิ่มเป็นกี่กิโล (ไม่บังคับ)'),
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: TextField(
-                      controller: _target,
-                      keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                      decoration: const InputDecoration(hintText: 'น้ำหนักเป้าหมาย', suffixText: 'กก.'),
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: TextField(
-                      controller: _weeks,
-                      keyboardType: TextInputType.number,
-                      decoration: const InputDecoration(hintText: 'ภายใน', suffixText: 'สัปดาห์'),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 6),
-              Text(
-                _targetError ?? _targetHint(),
-                style: TextStyle(fontSize: 12, height: 1.4, color: _targetError != null ? kRedText : kMuted),
-              ),
-            ],
+            if (_goal != 'maintain') ..._targetSection(),
             const SizedBox(height: 20),
             _PreviewCard(
               preview: _preview,
               loading: _previewLoading,
               complete: _complete,
               error: _previewError,
-              targetWeight: _hasValidTarget ? _t : (_keepTarget ? double.tryParse(_initTarget) : null),
+              targetWeight: _hasValidTarget ? _targetKg : null,
             ),
             const SizedBox(height: 20),
             FilledButton(
@@ -491,14 +480,100 @@ class _SetupScreenState extends State<SetupScreen> {
     );
   }
 
-  String _targetHint() {
-    final range = _targetRange, need = _minWeeks;
-    final parts = <String>[
-      if (range != null) _goal == 'lose' ? 'ลดได้ต่ำสุด ${range.$1} กก.' : 'เพิ่มได้สูงสุด ${range.$2} กก.',
-      if (need != null && _t != null) 'ต้องใช้อย่างน้อย $need สัปดาห์',
-      'ไม่ใส่ = ${_goal == 'lose' ? 'ลด' : 'เพิ่ม'}แบบปกติ',
+  /// น้ำหนักเป้าหมาย: ผู้ใช้พิมพ์เอง / ภายในกี่สัปดาห์: วงล้อ (ไม่ต้องพิมพ์)
+  List<Widget> _targetSection() {
+    final losing = _goal == 'lose';
+    final verb = losing ? 'ลด' : 'เพิ่ม';
+    final range = _targetRange;
+    final error = _targetError;
+    final target = error == null ? _targetKg : null;
+    final w = _w;
+    final minWeeks = target == null ? 1 : _minWeeksFor(target);
+    final firstWeek = _untouchedOldTarget && _weeks < minWeeks ? _weeks : minWeeks;
+    final weekOptions = [for (var i = firstWeek; i <= 104; i++) i];
+    final hasTarget = target != null && w != null;
+    final diff = (target != null && w != null) ? (target - w).abs() : 0.0;
+    return [
+      const SizedBox(height: 18),
+      _Label(losing ? 'อยากลดเหลือกี่กิโล (ไม่บังคับ)' : 'อยากเพิ่มเป็นกี่กิโล (ไม่บังคับ)'),
+      Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: TextField(
+              controller: _targetCtrl,
+              keyboardType: const TextInputType.numberWithOptions(decimal: true),
+              decoration: const InputDecoration(hintText: 'น้ำหนักเป้าหมาย', suffixText: 'กก.'),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            // แตะแล้วเปิดวงล้อเลือกสัปดาห์ (ต้องใส่น้ำหนักเป้าหมายก่อน)
+            child: InkWell(
+              borderRadius: BorderRadius.circular(12),
+              onTap: hasTarget ? () => _pickWeeks(weekOptions, firstWeek) : null,
+              child: InputDecorator(
+                isEmpty: !hasTarget,
+                decoration: InputDecoration(
+                  hintText: 'ภายในกี่สัปดาห์',
+                  enabled: hasTarget,
+                  suffixIcon: const Icon(Icons.expand_more_rounded),
+                ),
+                child: Text(hasTarget ? '$_weeks สัปดาห์' : '', style: const TextStyle(fontSize: 16, color: kInk)),
+              ),
+            ),
+          ),
+        ],
+      ),
+      const SizedBox(height: 6),
+      Text(
+        error ??
+            (hasTarget
+                ? '$verb ${fmtKg(diff)} กก. ใน $_weeks สัปดาห์ '
+                    '(${(diff / _weeks).toStringAsFixed(2)} กก./สัปดาห์) · เลือกได้ตั้งแต่ $minWeeks สัปดาห์'
+                : [
+                    if (range != null)
+                      losing ? 'ลดได้ต่ำสุด ${fmtKg(range.$1)} กก. (BMI 18.5)' : 'เพิ่มได้สูงสุด ${fmtKg(range.$2)} กก. (BMI ต่ำกว่า 23)',
+                    'ไม่ใส่ = $verbแบบปกติ',
+                  ].join(' · ')),
+        style: TextStyle(fontSize: 12, height: 1.4, color: error != null ? kRedText : kMuted),
+      ),
     ];
-    return parts.join(' · ');
+  }
+
+  /// เปิดวงล้อเลือกจำนวนสัปดาห์จากด้านล่างจอ กด "ตกลง" ถึงจะเปลี่ยนค่า
+  Future<void> _pickWeeks(List<int> options, int first) async {
+    var pick = _weeks;
+    final ok = await showModalBottomSheet<bool>(
+      context: context,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('ภายในกี่สัปดาห์',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: kInk)),
+              const SizedBox(height: 12),
+              _Wheel(
+                labels: [for (final n in options) '$n สัปดาห์'],
+                selected: (_weeks - first).clamp(0, options.length - 1),
+                onChanged: (i) => pick = options[i],
+              ),
+              const SizedBox(height: 14),
+              FilledButton(onPressed: () => Navigator.pop(ctx, true), child: const Text('ตกลง')),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (ok == true && mounted) {
+      _weeks = pick;
+      _updateDirty();
+      _schedulePreview();
+    }
   }
 
   static int _ageOf(DateTime birth) {
@@ -578,10 +653,9 @@ class _ChoiceChip extends StatelessWidget {
 
 class _OptionRow extends StatelessWidget {
   final String title;
-  final String subtitle;
   final bool selected;
   final VoidCallback onTap;
-  const _OptionRow({required this.title, required this.subtitle, required this.selected, required this.onTap});
+  const _OptionRow({required this.title, required this.selected, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
@@ -604,17 +678,90 @@ class _OptionRow extends StatelessWidget {
                   color: selected ? kGreenDark : kMuted, size: 22),
               const SizedBox(width: 12),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kInk)),
-                    Text(subtitle, style: const TextStyle(fontSize: 12, color: kMuted)),
-                  ],
-                ),
+                child: Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kInk)),
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// วงล้อเลือกค่า (ปัดขึ้นลง) ไม่ต้องพิมพ์
+class _Wheel extends StatefulWidget {
+  final List<String> labels;
+  final int selected;
+  final ValueChanged<int> onChanged;
+  const _Wheel({required this.labels, required this.selected, required this.onChanged});
+
+  @override
+  State<_Wheel> createState() => _WheelState();
+}
+
+class _WheelState extends State<_Wheel> {
+  late final _ctrl = FixedExtentScrollController(initialItem: widget.selected);
+  late int _current = widget.selected;
+
+  @override
+  void didUpdateWidget(covariant _Wheel old) {
+    super.didUpdateWidget(old);
+    _current = widget.selected;
+    // ค่าถูกปรับจากโค้ด (เช่น จำนวนสัปดาห์ขั้นต่ำเพิ่มขึ้น) ให้วงล้อเลื่อนตาม
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _ctrl.hasClients && _ctrl.selectedItem != widget.selected) {
+        _ctrl.jumpToItem(widget.selected);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 150,
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: kBorder),
+      ),
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          Container(
+            height: 40,
+            margin: const EdgeInsets.symmetric(horizontal: 8),
+            decoration: BoxDecoration(color: kGreenBg, borderRadius: BorderRadius.circular(10)),
+          ),
+          ListWheelScrollView.useDelegate(
+            controller: _ctrl,
+            itemExtent: 40,
+            diameterRatio: 1.6,
+            physics: const FixedExtentScrollPhysics(),
+            onSelectedItemChanged: (i) {
+              setState(() => _current = i);
+              widget.onChanged(i);
+            },
+            childDelegate: ListWheelChildBuilderDelegate(
+              childCount: widget.labels.length,
+              builder: (context, i) => Center(
+                child: Text(
+                  widget.labels[i],
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: i == _current ? FontWeight.w800 : FontWeight.w500,
+                    color: i == _current ? kGreenText : kInk,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }
