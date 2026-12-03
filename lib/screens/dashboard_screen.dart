@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:material_ui/material_ui.dart';
 
 import '../data/foods.dart';
@@ -7,6 +9,7 @@ import '../util.dart';
 import '../widgets/common.dart';
 import 'auth_screens.dart';
 import 'exercise_sheet.dart';
+import 'setup_screen.dart';
 
 /// สีของแต่ละมื้อ ใช้ร่วมกันหลายหน้า
 const Map<String, Color> kMealColors = {
@@ -345,6 +348,10 @@ class _BodyCard extends StatelessWidget {
             const Divider(height: 24, color: Color(0xFFF1F5F9)),
             _TargetProgress.of(app.profile)!,
           ],
+          if (app.profile?['target_reached'] == true && app.profile?['target_weight'] != null) ...[
+            const SizedBox(height: 12),
+            _TargetReachedCard(app: app),
+          ],
           const SizedBox(height: 12),
           SizedBox(
             width: double.infinity,
@@ -367,9 +374,384 @@ class _BodyCard extends StatelessWidget {
 
   /// อัปเดตน้ำหนักอย่างเดียว (ส่งแค่ weight: เป้าหมายและวันครบกำหนดเดิมไม่เปลี่ยน)
   Future<void> _updateWeight(BuildContext context, double? current) async {
+    final wasReached = AppState.instance.profile?['target_reached'] == true;
     final saved = await showDialog<bool>(context: context, builder: (_) => _WeightDialog(current: current));
-    if (saved == true && context.mounted) showSnack(context, 'อัปเดตน้ำหนักแล้ว');
+    if (saved != true || !context.mounted) return;
+    // ลดเร็วเกินไปเมื่อเทียบกับครั้งก่อน: เตือนทันที (ไม่ต้องรอดูที่การแจ้งเตือน)
+    final last = AppState.instance.profile?['last_weight_change'];
+    final change = last is Map ? (last['kg'] as num?)?.toDouble() : null;
+    final days = last is Map ? (last['days'] as num?)?.toInt() ?? 0 : 0;
+    final speed = change == null ? null : weightLossSpeed(change, days);
+    // เพิ่งถึงเป้าจากการอัปเดตครั้งนี้: หน้าต่าง "ถึงเป้าแล้ว" (รวมคำเตือนลดเร็วไว้ในหน้าต่างเดียว)
+    final p = AppState.instance.profile;
+    if (!wasReached && p?['target_reached'] == true && p?['target_weight'] != null) {
+      await _showTargetReached(context, p!, speed);
+      return;
+    }
+    if (change == null || speed == null) {
+      showSnack(context, 'อัปเดตน้ำหนักแล้ว');
+      return;
+    }
+    final (danger, perWeek) = speed;
+    final kg = change.abs();
+    final when = days == 0 ? 'ในวันเดียวกัน' : 'ใน $days วัน';
+    await showDialog<void>(
+      context: context,
+      builder: (c) => AlertDialog(
+        icon: Icon(Icons.warning_amber_rounded, color: danger ? kRedText : kOrangeText, size: 36),
+        title: Text(danger ? 'น้ำหนักลดเร็วเกินไป' : 'น้ำหนักลดเร็วกว่าที่แนะนำ'),
+        content: Text(
+          'ลดลง ${fmtKg(kg)} กก. $when '
+          '(เท่ากับประมาณ ${perWeek.toStringAsFixed(1)} กก./สัปดาห์)\n\n'
+          '${danger ? 'ลดเกิน 1.4 กก./สัปดาห์ เสี่ยงนิ่วในถุงน้ำดี เสียกล้ามเนื้อ และขาดสารอาหาร '
+              'กินให้ถึงเป้าแคลอรี่ทุกวัน ถ้ายังลดเร็วแบบนี้ควรปรึกษาแพทย์' : 'ไม่ควรลดเกิน 1 กก./สัปดาห์ ลองกินให้ใกล้เป้าแคลอรี่มากขึ้น'}\n\n'
+          'ถ้าใส่น้ำหนักผิด กดอัปเดตน้ำหนักใหม่ได้',
+          style: const TextStyle(height: 1.5),
+        ),
+        actions: [FilledButton(onPressed: () => Navigator.pop(c), child: const Text('เข้าใจแล้ว'))],
+      ),
+    );
   }
+
+  /// ถึงเป้าแล้ว: บอกผล ใช้เวลากี่สัปดาห์เทียบแผน แล้วพาไปเลือกแผนต่อ (ลด/เพิ่ม/รักษา)
+  Future<void> _showTargetReached(BuildContext context, Map<String, dynamic> p, (bool, double)? speed) async {
+    final target = (p['target_weight'] as num).toDouble();
+    final now = (p['weight'] as num?)?.toDouble() ?? target;
+    final prog = p['target_progress'];
+    final start = prog is Map ? (prog['start_weight'] as num?)?.toDouble() : null;
+    final setAt = DateTime.tryParse('${p['target_set_at']}');
+    final due = DateTime.tryParse('${p['target_date']}');
+    final today = DateTime.now();
+    final usedDays = setAt == null ? null : DateTime(today.year, today.month, today.day).difference(setAt).inDays;
+    final plannedWeeks = (setAt == null || due == null) ? null : (due.difference(setAt).inDays / 7).ceil();
+    final usedWeeks = usedDays == null ? null : (usedDays / 7).ceil().clamp(1, 999);
+    final plan = await showGeneralDialog<bool>(
+      context: context,
+      barrierDismissible: true,
+      barrierLabel: 'ปิด',
+      barrierColor: Colors.black54,
+      transitionDuration: const Duration(milliseconds: 380),
+      pageBuilder: (c, a1, a2) => _TargetReachedDialog(
+        losing: p['goal'] == 'lose',
+        start: start,
+        now: now,
+        target: target,
+        usedWeeks: usedWeeks,
+        earlyWeeks: (plannedWeeks != null && usedWeeks != null && plannedWeeks > usedWeeks)
+            ? plannedWeeks - usedWeeks
+            : null,
+        speed: speed,
+      ),
+      // เด้งขึ้นจากเล็กไปใหญ่
+      transitionBuilder: (c, anim, a2, child) => ScaleTransition(
+        scale: CurvedAnimation(parent: anim, curve: Curves.easeOutBack),
+        child: FadeTransition(opacity: anim, child: child),
+      ),
+    );
+    if (plan == true && context.mounted) {
+      Navigator.push(context, MaterialPageRoute(builder: (_) => const SetupScreen(editing: true)));
+    }
+  }
+}
+
+/// หน้าต่างฉลองถึงเป้า: หัวสีเขียวมีพลุกระดาษ ถ้วยรางวัลเด้ง ตัวเลขนับขึ้น
+class _TargetReachedDialog extends StatefulWidget {
+  final bool losing;
+  final double? start;
+  final double now;
+  final double target;
+  final int? usedWeeks;
+  final int? earlyWeeks;
+  final (bool, double)? speed;
+  const _TargetReachedDialog({
+    required this.losing,
+    required this.start,
+    required this.now,
+    required this.target,
+    required this.usedWeeks,
+    required this.earlyWeeks,
+    required this.speed,
+  });
+
+  @override
+  State<_TargetReachedDialog> createState() => _TargetReachedDialogState();
+}
+
+class _TargetReachedDialogState extends State<_TargetReachedDialog> with TickerProviderStateMixin {
+  // พลุกระดาษในส่วนหัว: ร่วงวนต่อเนื่องตลอดที่หน้าต่างเปิด (ไม่ค้างกลางจอ)
+  late final _confetti = AnimationController(vsync: this, duration: const Duration(milliseconds: 4000))..repeat();
+  late final _trophy = AnimationController(vsync: this, duration: const Duration(milliseconds: 900))..forward();
+  // ปืนพลุกระดาษ 2 มุมจอ: ยิงทุก 3.6 วินาที
+  late final _burst = AnimationController(vsync: this, duration: const Duration(milliseconds: 3600))..repeat();
+  late final _pieces = _Confetti.random(70);
+  late final _burstPieces = _BurstPiece.random(90);
+
+  @override
+  void dispose() {
+    _confetti.dispose();
+    _trophy.dispose();
+    _burst.dispose();
+    super.dispose();
+  }
+
+  /// แตะถ้วยรางวัล = ยิงพลุอีกรอบ
+  void _celebrateAgain() {
+    _trophy.forward(from: 0);
+    _burst
+      ..reset()
+      ..repeat();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final w = widget;
+    final changed = w.start == null ? null : (w.start! - w.now).abs();
+    final fast = w.speed;
+    return Stack(
+      children: [
+        Center(child: _card(w, changed, fast)),
+        // ปืนพลุกระดาษ: พุ่งจากมุมล่างซ้าย/ขวาของจอ ทับหน้าต่าง (แตะทะลุได้)
+        Positioned.fill(
+          child: IgnorePointer(
+            child: AnimatedBuilder(
+              animation: _burst,
+              builder: (_, _) => CustomPaint(painter: _BurstPainter(_burstPieces, _burst.value)),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _card(_TargetReachedDialog w, double? changed, (bool, double)? fast) {
+    return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 400),
+          child: Material(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(28),
+            clipBehavior: Clip.antiAlias,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                // ส่วนหัว: ไล่สีเขียว + พลุกระดาษ + ถ้วยรางวัล
+                SizedBox(
+                  height: 190,
+                  child: Stack(
+                    children: [
+                      Positioned.fill(
+                        child: DecoratedBox(
+                          decoration: const BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.topLeft,
+                              end: Alignment.bottomRight,
+                              colors: [Color(0xFF34D399), kGreenDark],
+                            ),
+                          ),
+                          child: AnimatedBuilder(
+                            animation: _confetti,
+                            builder: (_, _) => CustomPaint(painter: _ConfettiPainter(_pieces, _confetti.value)),
+                          ),
+                        ),
+                      ),
+
+                      Align(
+                        alignment: const Alignment(0, -0.15),
+                        child: GestureDetector(
+                          onTap: _celebrateAgain,
+                          child: ScaleTransition(
+                            scale: CurvedAnimation(parent: _trophy, curve: Curves.elasticOut),
+                            child: Container(
+                              width: 92,
+                              height: 92,
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(color: Colors.black.withValues(alpha: 0.18), blurRadius: 18, offset: const Offset(0, 6)),
+                                ],
+                              ),
+                              child: const Icon(Icons.emoji_events_rounded, size: 56, color: Color(0xFFF5B301)),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const Align(
+                        alignment: Alignment(0, 0.88),
+                        child: Text('ถึงเป้าหมายแล้ว!',
+                            style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800, color: Colors.white)),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (w.start != null)
+                        Text(
+                          '${fmtKg(w.start!)} → ${fmtKg(w.now)} กก.',
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: kMuted),
+                        ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          if (changed != null)
+                            _Stat(label: w.losing ? 'ลดไป' : 'เพิ่มขึ้น', value: changed, unit: 'กก.', decimals: 1),
+                          if (w.usedWeeks != null)
+                            _Stat(label: 'ใช้เวลา', value: w.usedWeeks!.toDouble(), unit: 'สัปดาห์'),
+                          if (w.earlyWeeks != null)
+                            _Stat(label: 'เร็วกว่าแผน', value: w.earlyWeeks!.toDouble(), unit: 'สัปดาห์'),
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      const Text(
+                        'แอปเปลี่ยนเป็นแคลอรี่แบบรักษาน้ำหนักให้แล้ว เลือกแผนต่อไปได้เลย',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 13, color: kMuted, height: 1.4),
+                      ),
+                      if (fast != null) ...[
+                        const SizedBox(height: 12),
+                        Container(
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: fast.$1 ? kRedBg : kOrangeBg,
+                            borderRadius: BorderRadius.circular(14),
+                          ),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Icon(Icons.health_and_safety_outlined, size: 20, color: fast.$1 ? kRedText : kOrangeText),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  'ช่วงที่ผ่านมาลดเร็ว ${fast.$2.toStringAsFixed(1)} กก./สัปดาห์ '
+                                  '${fast.$1 ? '(เกิน 1.4 กก./สัปดาห์ เสี่ยงต่อสุขภาพ)' : '(เกินที่แนะนำ 1 กก./สัปดาห์)'} '
+                                  'ต่อไปค่อย ๆ ลดหรือรักษาน้ำหนักจะปลอดภัยกว่า',
+                                  style: TextStyle(fontSize: 13, height: 1.4, color: fast.$1 ? kRedText : kOrangeText),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 18),
+                      FilledButton.icon(
+                        onPressed: () => Navigator.pop(context, true),
+                        icon: const Icon(Icons.flag_rounded),
+                        label: const Text('เลือกแผนต่อไป'),
+                        style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(50)),
+                      ),
+                      TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: const Text('ไว้ทีหลัง'),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+    );
+  }
+}
+
+/// ตัวเลขสรุป นับขึ้นจาก 0 ตอนเปิดหน้าต่าง
+class _Stat extends StatelessWidget {
+  final String label;
+  final double value;
+  final String unit;
+  final int decimals;
+  const _Stat({required this.label, required this.value, required this.unit, this.decimals = 0});
+
+  @override
+  Widget build(BuildContext context) {
+    return Expanded(
+      child: Container(
+        margin: const EdgeInsets.symmetric(horizontal: 4),
+        padding: const EdgeInsets.symmetric(vertical: 12),
+        decoration: BoxDecoration(color: kGreenBg, borderRadius: BorderRadius.circular(16)),
+        child: Column(
+          children: [
+            Text(label, style: const TextStyle(fontSize: 12, color: kGreenText)),
+            const SizedBox(height: 2),
+            TweenAnimationBuilder<double>(
+              tween: Tween(begin: 0, end: value),
+              duration: const Duration(milliseconds: 1100),
+              curve: Curves.easeOutCubic,
+              builder: (_, v, _) => Text(
+                v.toStringAsFixed(decimals),
+                style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800, color: kGreenText),
+              ),
+            ),
+            Text(unit, style: const TextStyle(fontSize: 12, color: kGreenText)),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// พลุกระดาษ: ชิ้นสีสุ่ม ตกลงมาพร้อมหมุนและแกว่ง
+class _Confetti {
+  final double x, delay, speed, size, spin, sway;
+  final Color color;
+  const _Confetti(this.x, this.delay, this.speed, this.size, this.spin, this.sway, this.color);
+
+  static const _colors = [Color(0xFFFFD166), Color(0xFFFF6B6B), Color(0xFF4D96FF), Colors.white, Color(0xFFB794F4)];
+
+  static List<_Confetti> random(int n) {
+    final r = math.Random();
+    return [
+      for (var i = 0; i < n; i++)
+        _Confetti(
+          r.nextDouble(),
+          r.nextDouble(), // จุดเริ่ม (กระจายทั้งความสูง)
+          // จำนวนรอบที่ตกต่อ 1 วงของ animation ต้องเป็นจำนวนเต็ม วนรอบใหม่แล้วชิ้นกระดาษจะไม่กระตุก
+          (1 + r.nextInt(2)).toDouble(),
+          5 + r.nextDouble() * 6,
+          (r.nextInt(5) - 2).toDouble(), // จำนวนรอบที่หมุน (จำนวนเต็ม เหตุผลเดียวกัน)
+          r.nextDouble() * 2 * math.pi,
+          _colors[r.nextInt(_colors.length)],
+        ),
+    ];
+  }
+}
+
+class _ConfettiPainter extends CustomPainter {
+  final List<_Confetti> pieces;
+  final double t; // 0..1
+  _ConfettiPainter(this.pieces, this.t);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint();
+    for (final p in pieces) {
+      // วนรอบ: ตกถึงล่างแล้วกลับขึ้นบนใหม่ ชิ้นที่เร็วไม่เท่ากันจึงไม่ตกพร้อมกัน
+      final local = (t * p.speed + p.delay) % 1.0;
+      final y = -20 + local * (size.height + 40);
+      final x = p.x * size.width + math.sin((t * p.speed + p.delay) * 2 * math.pi * 2 + p.sway) * 12;
+      paint.color = p.color.withValues(alpha: 0.9);
+      canvas
+        ..save()
+        ..translate(x, y)
+        ..rotate((t * p.speed + p.delay) * p.spin * 2 * math.pi / p.speed);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromCenter(center: Offset.zero, width: p.size, height: p.size * 0.55),
+            const Radius.circular(1.5)),
+        paint,
+      );
+      canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ConfettiPainter old) => old.t != t;
 }
 
 class _WeightDialog extends StatefulWidget {
@@ -441,7 +823,11 @@ class _TargetProgress extends StatelessWidget {
   final double behind;
   final bool reached;
   final int daysLeft;
+  final double? lastKg;    // น้ำหนักครั้งล่าสุดเทียบครั้งก่อน (จาก weight_logs)
+  final int? lastDays;
   const _TargetProgress({
+    this.lastKg,
+    this.lastDays,
     required this.start,
     required this.now,
     required this.target,
@@ -459,7 +845,10 @@ class _TargetProgress extends StatelessWidget {
     final now = (profile?['weight'] as num?)?.toDouble();
     final days = (profile?['target_days_left'] as num?)?.toInt();
     if (p is! Map || target == null || now == null || days == null) return null;
+    final last = profile?['last_weight_change'];
     return _TargetProgress(
+      lastKg: last is Map ? (last['kg'] as num?)?.toDouble() : null,
+      lastDays: last is Map ? (last['days'] as num?)?.toInt() : null,
       start: (p['start_weight'] as num).toDouble(),
       now: now,
       target: target,
@@ -481,7 +870,9 @@ class _TargetProgress extends StatelessWidget {
             ? ('น้ำหนัก${verb == 'ลด' ? 'ขึ้น' : 'ลง'}สวนทางเป้า ${fmtKg(-done)} กก.', kRedText)
             : behind >= 0.5
                 ? ('ช้ากว่าแผน ${fmtKg(behind)} กก. ลองกินให้ตรงเป้าแคลอรี่', kOrangeText)
-                : behind <= -0.5
+                : behind <= -1.5   // เกณฑ์เดียวกับคำเตือนอันตรายของ backend (FAST_AHEAD_OF_PLAN_KG)
+                    ? ('$verbเร็วกว่าแผน ${fmtKg(-behind)} กก. เร็วเกินไป กินให้ถึงเป้าแคลอรี่', kRedText)
+                    : behind <= -0.5
                     ? ('เร็วกว่าแผน ${fmtKg(-behind)} กก.', kGreenText)
                     : ('เป็นไปตามแผน', kGreenText);
     return Column(
@@ -513,9 +904,129 @@ class _TargetProgress extends StatelessWidget {
         const SizedBox(height: 2),
         Text('เริ่ม ${fmtKg(start)} → ตอนนี้ ${fmtKg(now)} → เป้า ${fmtKg(target)} กก.',
             style: const TextStyle(fontSize: 13, color: kMuted)),
+        if (lastKg != null) ...[
+          const SizedBox(height: 2),
+          Text(_lastChangeText(), style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: _lastChangeColor())),
+        ],
         const SizedBox(height: 2),
         Text(status, style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: color)),
       ],
+    );
+  }
+
+  /// "ครั้งล่าสุด −0.8 กก. เทียบกับ 3 วันก่อน"
+  String _lastChangeText() {
+    final kg = lastKg!;
+    final when = lastDays == null || lastDays == 0 ? 'ครั้งก่อนวันเดียวกัน' : '$lastDays วันก่อน';
+    if (kg.abs() < 0.05) return 'ครั้งล่าสุด น้ำหนักเท่าเดิม เทียบกับ$when';
+    final towardTarget = target < start ? kg < 0 : kg > 0;
+    final warn = towardTarget && _lastChangeTooFast ? ' (เร็วเกินไป)' : '';
+    return 'ครั้งล่าสุด ${kg < 0 ? '−' : '+'}${fmtKg(kg.abs())} กก. เทียบกับ$when$warn';
+  }
+
+  /// ไปทางเป้า = เขียว, สวนทางเป้า = ส้ม, ไปทางเป้าแต่เร็วเกิน 1 กก./สัปดาห์ = แดง
+  Color _lastChangeColor() {
+    final kg = lastKg!;
+    if (kg.abs() < 0.05) return kMuted;
+    final towardTarget = target < start ? kg < 0 : kg > 0;
+    if (!towardTarget) return kOrangeText;
+    return _lastChangeTooFast ? kRedText : kGreenText;
+  }
+
+  /// ลด: ใช้เกณฑ์เดียวกับคำเตือนตอนอัปเดตน้ำหนัก (เกิน 1 กก./สัปดาห์)
+  /// เพิ่ม: เกิน 1 กก./สัปดาห์ เหมือนกัน (เพดานเพิ่มน้ำหนักของแอป)
+  bool get _lastChangeTooFast {
+    final kg = lastKg!;
+    final days = lastDays ?? 0;
+    return weightLossSpeed(kg < 0 ? kg : -kg, days) != null;
+  }
+}
+
+/// ถึง/เลยน้ำหนักเป้าหมายแล้ว: ให้เลือก "รักษาน้ำหนัก" (ยกเลิกแผนเดิม) หรือ "ตั้งเป้าใหม่"
+/// ระหว่างยังไม่เลือก backend ใช้แคลแบบรักษาน้ำหนักให้อยู่แล้ว
+class _TargetReachedCard extends StatefulWidget {
+  final AppState app;
+  const _TargetReachedCard({required this.app});
+
+  @override
+  State<_TargetReachedCard> createState() => _TargetReachedCardState();
+}
+
+class _TargetReachedCardState extends State<_TargetReachedCard> {
+  bool _busy = false;
+
+  Future<void> _maintain() async {
+    setState(() => _busy = true);
+    try {
+      // เปลี่ยนเป้าหมาย = backend ล้างน้ำหนักเป้าหมายเดิมให้
+      await AppState.instance.saveProfile({'goal': 'maintain'});
+      if (mounted) showSnack(context, 'เปลี่ยนเป็นรักษาน้ำหนักแล้ว');
+    } catch (e) {
+      if (mounted) showSnack(context, '$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.app.profile ?? {};
+    final now = (p['weight'] as num).toDouble();
+    final target = (p['target_weight'] as num).toDouble();
+    final losing = p['goal'] == 'lose';
+    final past = losing ? target - now : now - target;   // เลยเป้าไปกี่กิโล
+    final canMaintain = allowedGoalsForBmi(widget.app.bmi).contains('maintain');
+    final overshoot = past > 0.5;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: overshoot ? const Color(0xFFFFF7ED) : kGreenBg,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            overshoot
+                ? 'น้ำหนัก${losing ? 'ต่ำ' : 'เกิน'}กว่าเป้าแล้ว ${fmtKg(past)} กก.'
+                : 'ถึงเป้าแล้ว 🎉',
+            style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: overshoot ? kOrangeText : kGreenText),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            overshoot
+                ? 'ไม่ต้อง${losing ? 'ลด' : 'เพิ่ม'}ต่อแล้ว ตอนนี้แอปตั้งแคลอรี่ให้พอดีกับที่ร่างกายใช้ เลือกว่าจะทำอะไรต่อ'
+                : 'ตอนนี้แอปตั้งแคลอรี่ให้พอดีกับที่ร่างกายใช้ เลือกว่าจะทำอะไรต่อ',
+            style: const TextStyle(fontSize: 13, color: kInk, height: 1.4),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              if (canMaintain) ...[
+                Expanded(
+                  child: FilledButton(
+                    onPressed: _busy ? null : _maintain,
+                    child: const Text('รักษาน้ำหนัก'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+              ],
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: _busy
+                      ? null
+                      : () => Navigator.push(
+                            context,
+                            MaterialPageRoute(builder: (_) => const SetupScreen(editing: true)),
+                          ),
+                  child: const Text('ตั้งเป้าใหม่'),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -630,4 +1141,69 @@ class _MealRow extends StatelessWidget {
       ],
     );
   }
+}
+
+/// ปืนพลุกระดาษ: ยิงขึ้นจากมุมล่างซ้ายและขวาของจอ แล้วร่วงตามแรงโน้มถ่วง พร้อมหมุนและพลิก
+class _BurstPiece {
+  final bool fromLeft;
+  final double angle, speed, size, spin, delay, flip;
+  final Color color;
+  const _BurstPiece(this.fromLeft, this.angle, this.speed, this.size, this.spin, this.delay, this.flip, this.color);
+
+  static const _colors = [Color(0xFFFFD166), Color(0xFFFF6B6B), Color(0xFF4D96FF), Color(0xFF22C55E), Color(0xFFB794F4)];
+
+  static List<_BurstPiece> random(int n) {
+    final r = math.Random();
+    return [
+      for (var i = 0; i < n; i++)
+        _BurstPiece(
+          i.isEven,
+          (55 + r.nextDouble() * 25) * math.pi / 180, // มุมเงย 55-80 องศา เอียงเข้ากลางจอ
+          1.0 + r.nextDouble() * 0.55,
+          7 + r.nextDouble() * 6,
+          (r.nextDouble() - 0.5) * 16,
+          r.nextDouble() * 0.08,
+          4 + r.nextDouble() * 6,
+          _colors[r.nextInt(_colors.length)],
+        ),
+    ];
+  }
+}
+
+class _BurstPainter extends CustomPainter {
+  final List<_BurstPiece> pieces;
+  final double t; // 0..1 ต่อรอบ
+  _BurstPainter(this.pieces, this.t);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint();
+    final h = size.height;
+    for (final p in pieces) {
+      final s = ((t - p.delay) / (1 - p.delay)).clamp(0.0, 1.0) * 2.4; // วินาทีสมมติ
+      if (s <= 0) continue;
+      final v = p.speed * h;               // ความเร็วต้น
+      final g = 1.1 * h;                   // แรงโน้มถ่วง
+      final dx = math.cos(p.angle) * v * s * 0.55;
+      final y = h + 10 - math.sin(p.angle) * v * s + 0.5 * g * s * s;
+      final x = p.fromLeft ? -10 + dx : size.width + 10 - dx;
+      if (y > h + 30) continue;
+      paint.color = p.color.withValues(alpha: (1.2 - s / 2.4).clamp(0.0, 1.0));
+      // พลิกไปมา (ความกว้างหดขยาย) ให้ดูเหมือนกระดาษจริงที่ปลิว
+      final w = p.size * math.cos(s * p.flip).abs().clamp(0.15, 1.0);
+      canvas
+        ..save()
+        ..translate(x, y)
+        ..rotate(s * p.spin);
+      canvas.drawRRect(
+        RRect.fromRectAndRadius(Rect.fromCenter(center: Offset.zero, width: w, height: p.size * 0.5),
+            const Radius.circular(1.5)),
+        paint,
+      );
+      canvas.restore();
+    }
+  }
+
+  @override
+  bool shouldRepaint(_BurstPainter old) => old.t != t;
 }

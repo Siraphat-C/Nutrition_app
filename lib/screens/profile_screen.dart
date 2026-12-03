@@ -43,7 +43,7 @@ class ProfileScreen extends StatelessWidget {
                     alignment: Alignment.center,
                     decoration: BoxDecoration(color: kGreenBg, borderRadius: BorderRadius.circular(28)),
                     child: Text(
-                      app.username.isEmpty ? '?' : app.username.substring(0, 1).toUpperCase(),
+                      nameInitial(app.username),
                       style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: kGreenText),
                     ),
                   ),
@@ -97,7 +97,10 @@ class ProfileScreen extends StatelessWidget {
             const SizedBox(height: 14),
             AppCard(
               padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Column(
+              // ListTile ต้องมี Material ครอบ ไม่งั้นพื้นขาวของ AppCard บังเอฟเฟกต์ตอนกด (ขึ้นคำเตือนใน terminal)
+              child: Material(
+                type: MaterialType.transparency,
+                child: Column(
                 children: [
                   ListTile(
                     leading: const Icon(Icons.lock_outline, color: kInk),
@@ -124,6 +127,7 @@ class ProfileScreen extends StatelessWidget {
                     },
                   ),
                 ],
+              ),
               ),
             ),
           ],

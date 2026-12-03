@@ -99,12 +99,23 @@ def test_daily_calories_from_target():
     assert g.daily_calories == round(g.tdee + 550, 2)
 
 
-def test_expired_or_wrong_direction_target_falls_back():
+def test_expired_target_falls_back():
     base = calculate_daily_requirement("male", date(2000, 1, 1), 80, 175, 1, "lose", TODAY)
-    for days, target in [(0, 75), (-3, 75), (30, 85)]:
+    for days in (0, -3):   # เลยวันครบกำหนดแต่ยังไม่ถึงเป้า
         r = calculate_daily_requirement("male", date(2000, 1, 1), 80, 175, 1, "lose", TODAY,
-                                        target_weight=target, target_days=days)
+                                        target_weight=75, target_days=days)
         assert r.daily_calories == base.daily_calories   # ใช้ -500 ตามเดิม
+
+
+def test_reached_target_switches_to_maintain_calories():
+    # ลดถึง/เลยเป้าแล้ว (เป้า 85 น้ำหนัก 80) = กินแบบรักษาน้ำหนัก ไม่ลดต่อ
+    for days in (30, 0, -10):
+        r = calculate_daily_requirement("male", date(2000, 1, 1), 80, 175, 1, "lose", TODAY,
+                                        target_weight=85, target_days=days)
+        assert r.daily_calories == round(r.tdee, 2)
+    g = calculate_daily_requirement("male", date(2000, 1, 1), 66, 170, 1, "gain", TODAY,
+                                    target_weight=65, target_days=10)
+    assert g.daily_calories == round(g.tdee, 2)
 
 
 def test_target_still_respects_calorie_floor():

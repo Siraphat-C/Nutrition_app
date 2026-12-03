@@ -30,6 +30,9 @@ class _ScanScreenState extends State<ScanScreen> {
 
   // ผลวิเคราะห์ (แก้ได้)
   double? _confidence;
+  String _status = 'ok';                     // ok | uncertain | bad_image (จาก backend)
+  List<String> _issueMessages = const [];    // เช่น "รูปเบลอ ถือกล้องให้นิ่งแล้วถ่ายใหม่"
+  List<Map<String, dynamic>> _candidates = const [];   // 3 อันดับแรกที่ AI คิดว่าใช่
   int? _foodId;
   String? _foodName;
   String? _foodNameTh;
@@ -52,6 +55,9 @@ class _ScanScreenState extends State<ScanScreen> {
         _foodName = null;
         _foodNameTh = null;
         _confidence = null;
+        _status = 'ok';
+        _issueMessages = const [];
+        _candidates = const [];
         _per100g = null;
         _grams = kDefaultPlateGrams;
         _gramsEdited = false;
@@ -75,6 +81,12 @@ class _ScanScreenState extends State<ScanScreen> {
         _confidence = (r['confidence'] as num?)?.toDouble();
         _foodId = (r['food_id'] as num?)?.toInt();
         _per100g = (r['calories_per_100g'] as num?)?.toDouble();
+        _status = (r['status'] as String?) ?? 'ok';
+        _issueMessages = [for (final m in (r['issue_messages'] as List? ?? const [])) '$m'];
+        _candidates = [
+          for (final c in (r['candidates'] as List? ?? const []))
+            if (c is Map) Map<String, dynamic>.from(c),
+        ];
       });
     } on ApiException catch (e) {
       setState(() => _error = e.message);
@@ -120,8 +132,21 @@ class _ScanScreenState extends State<ScanScreen> {
         _foodNameTh = picked['food_name_th'] as String?;
         _per100g = (picked['calories_per_100g'] as num?)?.toDouble();
         _confidence = null; // ผู้ใช้เลือกเอง
+        _status = 'ok';
       });
     }
+  }
+
+  /// เลือกจากตัวเลือกที่ AI เสนอ
+  void _pickCandidate(Map<String, dynamic> c) {
+    setState(() {
+      _foodId = (c['food_id'] as num?)?.toInt();
+      _foodName = c['food_name'] as String?;
+      _foodNameTh = c['food_name_th'] as String?;
+      _per100g = (c['calories_per_100g'] as num?)?.toDouble();
+      _confidence = null; // ผู้ใช้เลือกเอง
+      _status = 'ok';
+    });
   }
 
   static String _kcalText(double? per100) =>
@@ -186,6 +211,14 @@ class _ScanScreenState extends State<ScanScreen> {
           AlertCard(level: AlertLevel.danger, title: 'วิเคราะห์ไม่สำเร็จ', detail: _error!),
         ],
         if (_foodName != null && !_analyzing) ...[
+          if (_issueMessages.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            AlertCard(
+              level: AlertLevel.warning,
+              title: 'รูปนี้อาจทำให้ AI ทายผิด',
+              detail: '${_issueMessages.join(' · ')}\nกด "ถ่ายรูป" เพื่อถ่ายใหม่ หรือตรวจเมนูด้านล่างก่อนบันทึก',
+            ),
+          ],
           const SizedBox(height: 14),
           _resultCard(),
           const SizedBox(height: 12),
@@ -238,6 +271,25 @@ class _ScanScreenState extends State<ScanScreen> {
             const SizedBox(height: 10),
             const Text('AI ไม่ค่อยแน่ใจ ตรวจดูว่าเมนูถูกไหม',
                 style: TextStyle(fontSize: 13, color: kOrangeText, fontWeight: FontWeight.w600)),
+          ],
+          // AI ไม่มั่นใจหรือรูปมีปัญหา: เสนอ 3 อันดับแรกให้แตะเลือกได้ทันที
+          if (_status != 'ok' && _candidates.length > 1) ...[
+            const SizedBox(height: 10),
+            const Text('หรือเป็นเมนูไหนในนี้?', style: TextStyle(fontSize: 13, color: kMuted)),
+            const SizedBox(height: 6),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (final c in _candidates)
+                  ChoiceChip(
+                    label: Text('${thaiFoodName(c['food_name'] as String?, c['food_name_th'])} '
+                        '${(((c['confidence'] as num?) ?? 0) * 100).toStringAsFixed(0)}%'),
+                    selected: c['food_name'] == _foodName,
+                    onSelected: (_) => _pickCandidate(c),
+                  ),
+              ],
+            ),
           ],
           if (_foodId == null) ...[
             const SizedBox(height: 10),
