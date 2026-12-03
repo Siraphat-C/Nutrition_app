@@ -21,9 +21,10 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, EmailStr, Field
 from supabase import Client, create_client
 from ultralytics import YOLO
 
-from dashboard import Meal, build_alerts, month_summary, local_day
+from dashboard import ALERT_ORDER, Meal, build_alerts, local_day, month_summary, target_alerts
 from exercise import ACTIVITIES, MAX_MINUTES, MIN_MINUTES, activity_list, calories_burned
 from food_sync import display_name, missing_classes, model_class_names
+from image_quality import ISSUE_TEXT, TOP_CANDIDATES, assess, prediction_status
 from nutrition import (
     KCAL_PER_KG,
     MAX_TARGET_WEEKS,
@@ -35,6 +36,7 @@ from nutrition import (
     min_target_weeks,
     target_applies,
     target_progress,
+    target_reached,
     target_weight_range,
 )
 from validation import (
@@ -628,7 +630,28 @@ def target_info(profile: dict) -> dict:
         progress = target_progress(
             float(start), float(weight), float(target),
             date.fromisoformat(str(set_at)), date.fromisoformat(str(profile["target_date"])), today)
-    return {"target_days_left": days, "target_active": active, "target_progress": progress}
+    reached = weight is not None and target is not None and target_reached(
+        profile.get("goal") or "", float(weight), float(target))
+    return {"target_days_left": days, "target_active": active, "target_progress": progress,
+            "target_reached": reached,
+            # ส่งเสมอ (ไม่ต้องมีเป้าหมาย) แอปใช้เตือนตอนอัปเดตน้ำหนักแล้วลดเร็วเกินไป
+            "last_weight_change": last_weight_change(profile["user_id"])}
+
+
+def last_weight_change(user_id: int) -> dict | None:
+    """น้ำหนักครั้งล่าสุดเทียบกับครั้งก่อน: {kg: -0.8, days: 3} (บันทึกไม่ถึง 2 ครั้ง = None)"""
+    try:
+        rows = supabase.table("weight_logs").select("weight, logged_at") \
+            .eq("user_id", user_id).order("logged_at", desc=True).limit(2).execute().data
+    except APIError:
+        return None
+    if len(rows) < 2:
+        return None
+    newer, older = rows
+    t1 = datetime.fromisoformat(str(newer["logged_at"]).replace("Z", "+00:00"))
+    t0 = datetime.fromisoformat(str(older["logged_at"]).replace("Z", "+00:00"))
+    return {"kg": round(float(newer["weight"]) - float(older["weight"]), 2),
+            "days": max(0, (local_day(t1, LOCAL_TZ) - local_day(t0, LOCAL_TZ)).days)}
 
 
 def check_goal_allowed(weight, height, goal) -> None:
@@ -834,27 +857,50 @@ def analyze_food(file: UploadFile = File(...), current_user: dict = Depends(get_
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
         raise HTTPException(status_code=400, detail="ไม่สามารถอ่านไฟล์รูปภาพได้")
 
+    # ตรวจคุณภาพรูปก่อน (เบลอ มืด สว่างจ้า เล็กเกินไป) ยังวิเคราะห์ต่อ แต่แอปจะบอกให้ถ่ายใหม่
+    quality = assess(image)
+
     with model_lock:
         results = model(image, verbose=False)
-    predicted_class_id = results[0].probs.top1
-    confidence_score = float(results[0].probs.top1conf)
-    predicted_class_name = model.names[predicted_class_id]
+    probs = results[0].probs
+    confidence_score = float(probs.top1conf)
+    top_ids = list(probs.top5)[:TOP_CANDIDATES]
+    top_confs = [float(c) for c in list(probs.top5conf)[:TOP_CANDIDATES]]
+    top_names = [model.names[i] for i in top_ids]
 
-    response = supabase.table("foods").select("*").eq("food_name", predicted_class_name).execute()
-    food = response.data[0] if response.data else None
+    rows = supabase.table("foods").select("*").in_("food_name", top_names).execute().data
+    by_name = {row["food_name"]: row for row in rows}
+    candidates = [
+        {
+            "food_name": name,
+            "food_name_th": (by_name.get(name) or {}).get("food_name_th"),
+            "confidence": round(conf, 4),
+            "food_id": (by_name.get(name) or {}).get("food_id"),
+            "calories_per_100g": (by_name.get(name) or {}).get("calories_per_100g"),
+        }
+        for name, conf in zip(top_names, top_confs)
+    ]
+    best = candidates[0]
+    status_ = prediction_status(quality, confidence_score)
 
     # 0 kcal = แอดมินยังไม่ได้ใส่ค่าจริง (ไม่มีจานข้าวไหน 0 kcal) ถือว่ายังไม่มีข้อมูล
-    has_calories = bool(food) and float(food.get("calories_per_100g") or 0) > 0
-    return ok(
-        "วิเคราะห์สำเร็จ" if has_calories else "วิเคราะห์สำเร็จ แต่ไม่พบข้อมูลแคลอรี่ของเมนูนี้ในฐานข้อมูล",
-        {
-            "food_name": predicted_class_name,
-            "food_name_th": (food or {}).get("food_name_th"),
-            "confidence": round(confidence_score, 4),
-            "food_id": food["food_id"] if food else None,
-            "calories_per_100g": food["calories_per_100g"] if food else None,
-        },
-    )
+    has_calories = float(best["calories_per_100g"] or 0) > 0
+    if status_ == "bad_image":
+        message = "รูปไม่ชัด ผลอาจผิด แนะนำให้ถ่ายใหม่"
+    elif status_ == "uncertain":
+        message = "AI ไม่แน่ใจ เลือกเมนูที่ถูกต้องจากตัวเลือก"
+    elif not has_calories:
+        message = "วิเคราะห์สำเร็จ แต่ไม่พบข้อมูลแคลอรี่ของเมนูนี้ในฐานข้อมูล"
+    else:
+        message = "วิเคราะห์สำเร็จ"
+    return ok(message, {
+        **best,
+        "confidence": round(confidence_score, 4),
+        "status": status_,                      # ok | uncertain | bad_image
+        "issues": quality.issues,               # blurry | too_dark | too_bright | too_small
+        "issue_messages": [ISSUE_TEXT[i] for i in quality.issues],
+        "candidates": candidates,               # 3 อันดับแรก ให้ผู้ใช้เลือกได้ทันที
+    })
 
 
 # ==========================================
@@ -1083,7 +1129,15 @@ def dashboard_alerts(current_user: dict = Depends(get_current_user)):
         meals, weights, goal,
         requirement.bmr if requirement else None,
         profile.get("gender"), profile.get("goal"), today, LOCAL_TZ, burned,
+        weight_kg=_as_float(profile.get("weight")), height_cm=_as_float(profile.get("height")),
     )
+    info = target_info(profile)
+    if profile.get("target_weight") is not None and (info["target_active"] or info["target_reached"]):
+        data["alerts"] += target_alerts(
+            profile.get("goal"),
+            None if profile.get("weight") is None else float(profile["weight"]),
+            float(profile["target_weight"]), info["target_progress"])
+        data["alerts"].sort(key=lambda a: ALERT_ORDER[a["level"]])
     return ok("ดึงข้อมูลสำเร็จ", data)
 
 

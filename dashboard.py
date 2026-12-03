@@ -9,6 +9,10 @@
 - ขั้นต่ำ 1,200 kcal (หญิง) / 1,500 kcal (ชาย): 2013 AHA/ACC/TOS Obesity Guideline (nutrition.MIN_CALORIES)
 - แคลอรี่สุทธิ = กิน - เผาผลาญจากการออกกำลังกาย (exercise.py) ใช้เทียบกับเป้า
   ส่วนเกณฑ์ "กินน้อยเกินไป" ใช้แคลอรี่ที่กินจริง ไม่หักการออกกำลังกาย
+- ออกกำลังกายแต่กินไม่พอ: IOC consensus statement on REDs (2018, 2023; Br J Sports Med 2023;57:1073-97)
+  Energy Availability (EA) = (กิน - เผาผลาญจากออกกำลังกาย) / Fat-free mass (กก.)
+  EA < 30 kcal/kg FFM/วัน = หลายระบบในร่างกายทำงานผิดปกติ
+  FFM ประมาณจากสูตร Janmahasatian S, et al. Clin Pharmacokinet 2005;44(10):1051-65
 - ทีมกำหนดเอง (รออาจารย์ยืนยัน): กินเกินเป้าเกิน 10%, น้ำหนักขึ้นเกิน 0.5 กก./สัปดาห์,
   ช่วง "พอดี" = เป้า ±10%
 """
@@ -22,13 +26,21 @@ from datetime import date, datetime, timedelta, tzinfo
 
 from nutrition import KCAL_PER_KG, MIN_CALORIES
 
+# อัตราลดน้ำหนัก (กก./สัปดาห์)
+# - ไม่เกิน 1 กก. = ปลอดภัย: CDC (1-2 ปอนด์/สัปดาห์), NHS และ NICE CG189 (0.5-1 กก./สัปดาห์)
+# - เกิน 1.4 กก. (3 ปอนด์) = อันตราย: NIDDK พบว่าลดเกิน 3 ปอนด์/สัปดาห์ เสี่ยงนิ่วในถุงน้ำดีมากขึ้น
 MAX_SAFE_LOSS_KG_PER_WEEK = 1.0
+DANGER_LOSS_KG_PER_WEEK = 1.4
 FAST_GAIN_KG_PER_WEEK = 0.5     # ทีมกำหนด
 ON_TARGET_BAND = 0.10           # ทีมกำหนด: เป้า ±10% ถือว่าพอดี
 MIN_DAYS_FOR_ANALYSIS = 3       # ต้องบันทึกอย่างน้อย 3 วันใน 7 วัน ถึงจะเตือนเรื่องการกิน
 WEIGHT_WINDOW_DAYS = 28         # ใช้น้ำหนักย้อนหลังไม่เกิน 4 สัปดาห์
 MIN_WEIGHT_SPAN_DAYS = 6        # จุดน้ำหนักต้องห่างกันอย่างน้อย 6 วัน ถึงจะคำนวณอัตราได้
 MEAL_TYPES = ("breakfast", "lunch", "dinner", "snack")
+LOW_EA_KCAL_PER_KG_FFM = 30     # IOC REDs
+LOW_EA_ALERT_DAYS = 2           # ทีมกำหนด: เกิดอย่างน้อย 2 วันใน 7 วัน ถึงเตือน (วันเดียวยังไม่ถือว่าอันตราย)
+MIN_MEALS_FOR_EA = 2            # ทีมกำหนด: วันที่บันทึกอาหารไม่ถึง 2 มื้อ ไม่นับ (อาจบันทึกไม่ครบ)
+TODAY_EA_MIN_BURNED = 500       # ทีมกำหนด: เตือน "วันนี้กินไม่พอ" เมื่อออกกำลังกายตั้งแต่ 500 kcal (กันเตือนตอนเช้าที่ออกนิดเดียว)
 
 
 @dataclass
@@ -134,10 +146,45 @@ def weight_rate_per_week(weights: list[tuple[datetime, float]], today: date, tz:
     return (kg1 - kg0) / span_days * 7
 
 
+def fat_free_mass(gender: str | None, weight_kg: float | None, height_cm: float | None) -> float | None:
+    """ประมาณมวลไร้ไขมัน (กก.) สูตร Janmahasatian 2005
+    ชาย: 9270 x W / (6680 + 216 x BMI), หญิง: 9270 x W / (8780 + 244 x BMI)"""
+    if gender not in ("male", "female") or not weight_kg or not height_cm:
+        return None
+    bmi = weight_kg / (height_cm / 100) ** 2
+    if gender == "male":
+        return 9270 * weight_kg / (6680 + 216 * bmi)
+    return 9270 * weight_kg / (8780 + 244 * bmi)
+
+
+def min_net_calories(ffm: float, goal: float) -> float:
+    """แคลสุทธิ (กิน - ออกกำลังกาย) ต่ำสุดที่ไม่เตือน = ค่าที่ต่ำกว่าระหว่าง
+    - 30 x FFM (เกณฑ์ IOC) และ
+    - เป้าของแอป - 10% (คนที่ลดน้ำหนักตามแผนของแอป ซึ่งมีเพดาน 1 กก./สัปดาห์และแคลขั้นต่ำคุมอยู่แล้ว ไม่โดนเตือน)"""
+    return min(LOW_EA_KCAL_PER_KG_FFM * ffm, goal * (1 - ON_TARGET_BAND))
+
+
+def low_energy_days(meals: list[Meal], burned_by_day: dict[date, float], days: list[date],
+                    ffm: float | None, goal: float | None, tz: tzinfo) -> list[date]:
+    """วันที่ออกกำลังกายแต่กินไม่พอ: แคลสุทธิต่ำกว่า min_net_calories
+    นับเฉพาะวันที่ออกกำลังกาย และบันทึกอาหารอย่างน้อย 2 มื้อ (กันเตือนผิดจากบันทึกไม่ครบ)"""
+    if not ffm or not goal:
+        return []
+    floor = min_net_calories(ffm, goal)
+    eaten = totals_by_day(meals, tz)
+    meal_count: dict[date, int] = defaultdict(int)
+    for m in meals:
+        meal_count[local_day(m.eaten_at, tz)] += 1
+    return [d for d in days
+            if burned_by_day.get(d, 0) > 0 and meal_count[d] >= MIN_MEALS_FOR_EA
+            and eaten.get(d, 0.0) - burned_by_day[d] < floor]
+
+
 def build_alerts(meals: list[Meal], weights: list[tuple[datetime, float]], goal: float | None,
                  bmr: float | None, gender: str | None, goal_type: str | None,
                  today: date, tz: tzinfo,
-                 burned_by_day: dict[date, float] | None = None) -> dict:
+                 burned_by_day: dict[date, float] | None = None,
+                 weight_kg: float | None = None, height_cm: float | None = None) -> dict:
     """การ์ดเตือน + แคลอรี่ 7 วันล่าสุด (6 วันก่อน + วันนี้)
     burned_by_day = แคลอรี่ที่เผาผลาญจากการออกกำลังกายแต่ละวัน (วันตามเวลาไทย)
     last7: calories = สุทธิ (กิน - เผาผลาญ), eaten = กิน, burned = เผาผลาญ"""
@@ -203,11 +250,45 @@ def build_alerts(meals: list[Meal], weights: list[tuple[datetime, float]], goal:
         alerts.append(_alert("warning", "today_over_goal",
                              f"วันนี้กินเกินเป้าแล้ว {today_total - goal:,.0f} kcal", hint))
 
+    ffm = fat_free_mass(gender, weight_kg, height_cm)
+    today_burned = burned.get(today, 0.0)
+    # วันนี้ C: เผาผลาญจากการออกกำลังกายมากกว่าเป้าแคลทั้งวัน (มักเป็นบันทึกผิด หรือหนักเกินไปจริง)
+    if today_burned > goal:
+        alerts.append(_alert(
+            "danger", "today_exercise_extreme",
+            f"วันนี้ออกกำลังกายเผาผลาญ {today_burned:,.0f} kcal มากกว่าพลังงานที่ควรได้ทั้งวัน ({goal:,.0f} kcal)",
+            "ตรวจว่าบันทึกเวลาถูกไหม ถ้าถูก ให้ร่างกายได้พักและกินให้พอ "
+            "ถ้าเวียนหัว เจ็บหน้าอก หรือหายใจไม่ทัน ให้หยุดและพบแพทย์",
+        ))
+    # วันนี้ A: ออกกำลังกายตั้งแต่ 500 kcal แล้วกินยังไม่พอ (บอกว่าต้องกินอีกเท่าไร)
+    if ffm and today_burned >= TODAY_EA_MIN_BURNED:
+        short = min_net_calories(ffm, goal) - (eaten.get(today, 0.0) - today_burned)
+        if short > 0:
+            alerts.append(_alert(
+                "warning", "today_low_energy",
+                f"วันนี้ออกกำลังกายเผาผลาญ {today_burned:,.0f} kcal ต้องกินอีกอย่างน้อย {short:,.0f} kcal",
+                "ให้ร่างกายมีพลังงานพอซ่อมแซมกล้ามเนื้อและทำงานปกติ กินแล้วการแจ้งเตือนนี้จะหายไปเอง",
+            ))
+
+    low_ea = low_energy_days(meals, burned, window, ffm, goal, tz)
+    if len(low_ea) >= LOW_EA_ALERT_DAYS:
+        alerts.append(_alert(
+            "danger", "low_energy_availability",
+            f"ออกกำลังกายหนักแต่กินไม่พอ {len(low_ea)} วัน ใน 7 วันที่ผ่านมา",
+            "หักพลังงานที่ใช้ออกกำลังกายแล้ว ร่างกายเหลือพลังงานไม่พอใช้ เสี่ยงอ่อนเพลียและบาดเจ็บ "
+            "วันที่ออกกำลังกายให้กินเพิ่มจนถึงเป้า ถ้าบันทึกไม่ครบทุกมื้อ ตัวเลขนี้อาจต่ำกว่าความจริง",
+        ))
+
     rate = weight_rate_per_week(weights, today, tz)
     if rate is not None:
-        if rate < -MAX_SAFE_LOSS_KG_PER_WEEK:
+        if rate < -DANGER_LOSS_KG_PER_WEEK:
             alerts.append(_alert("danger", "weight_loss_too_fast",
-                                 f"น้ำหนักลดเร็ว {abs(rate):.1f} กก./สัปดาห์",
+                                 f"น้ำหนักลดเร็วเกินไป {abs(rate):.1f} กก./สัปดาห์",
+                                 "ลดเกิน 1.4 กก./สัปดาห์ เสี่ยงนิ่วในถุงน้ำดีและเสียกล้ามเนื้อ "
+                                 "กินให้ถึงเป้าแคลอรี่ ถ้ายังลดเร็วแบบนี้ควรปรึกษาแพทย์"))
+        elif rate < -MAX_SAFE_LOSS_KG_PER_WEEK:
+            alerts.append(_alert("warning", "weight_loss_fast",
+                                 f"น้ำหนักลดเร็วกว่าที่แนะนำ {abs(rate):.1f} กก./สัปดาห์",
                                  "ไม่ควรลดเกิน 1 กก./สัปดาห์ ลองเพิ่มพลังงานจากอาหารให้ใกล้เป้า"))
         elif rate > FAST_GAIN_KG_PER_WEEK and goal_type in ("lose", "maintain"):
             alerts.append(_alert("warning", "weight_gain_fast",
@@ -218,9 +299,39 @@ def build_alerts(meals: list[Meal], weights: list[tuple[datetime, float]], goal:
                                  f"น้ำหนักลดลง {abs(rate):.1f} กก./สัปดาห์",
                                  "อยู่ในเกณฑ์ปลอดภัย (ไม่เกิน 1 กก./สัปดาห์)"))
 
-    order = {"danger": 0, "warning": 1, "info": 2, "good": 3}
-    alerts.sort(key=lambda a: order[a["level"]])
+    alerts.sort(key=lambda a: ALERT_ORDER[a["level"]])
     return {"goal": goal, "alerts": alerts, "last7": last7}
+
+
+ALERT_ORDER = {"danger": 0, "warning": 1, "info": 2, "good": 3}
+REACHED_MARGIN_KG = 0.5        # ห่างจากเป้าไม่เกิน 0.5 กก. ถือว่าถึงเป้า
+FAST_AHEAD_OF_PLAN_KG = 1.5    # เร็วกว่าแผนตั้งแต่ 1.5 กก. ถือว่าเร็วเกินไป
+
+
+def target_alerts(goal_type: str | None, weight: float | None, target_weight: float | None,
+                  progress: dict | None) -> list[dict]:
+    """การ์ดเตือนเกี่ยวกับน้ำหนักเป้าหมาย: ถึงเป้าแล้ว / เลยเป้า / เร็วกว่าแผนมาก"""
+    if goal_type not in ("lose", "gain") or weight is None or target_weight is None:
+        return []
+    losing = goal_type == "lose"
+    past = (target_weight - weight) if losing else (weight - target_weight)   # เลยเป้ามากี่กิโล
+    if past > REACHED_MARGIN_KG:
+        word = "ต่ำกว่า" if losing else "เกิน"
+        return [_alert("warning", "past_target",
+                       f"น้ำหนัก{word}เป้าแล้ว {past:.1f} กก.",
+                       f"ไม่ต้อง{'ลด' if losing else 'เพิ่ม'}ต่อแล้ว ควรเปลี่ยนเป็นรักษาน้ำหนัก "
+                       "กดปุ่มที่การ์ดน้ำหนักด้านล่าง")]
+    if past >= -REACHED_MARGIN_KG:
+        return [_alert("good", "target_reached", "ถึงน้ำหนักเป้าหมายแล้ว 🎉",
+                       "ตอนนี้แคลต่อวันปรับเป็นแบบรักษาน้ำหนักแล้ว เลือกรักษาน้ำหนักหรือตั้งเป้าใหม่ที่การ์ดน้ำหนัก")]
+    if progress and progress.get("behind_kg") is not None and progress["behind_kg"] <= -FAST_AHEAD_OF_PLAN_KG:
+        ahead = -progress["behind_kg"]
+        word = "ลด" if losing else "เพิ่ม"
+        return [_alert("danger", "ahead_of_plan",
+                       f"{word}น้ำหนักเร็วกว่าแผน {ahead:.1f} กก.",
+                       f"{word}เร็วเกินไปอาจเสียกล้ามเนื้อและขาดสารอาหาร "
+                       "กินให้ถึงเป้าแคลอรี่ทุกวัน ไม่ต้องกินน้อยกว่าที่แอปแนะนำ")]
+    return []
 
 
 def _alert(level: str, code: str, title: str, detail: str) -> dict:

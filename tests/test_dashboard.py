@@ -157,3 +157,111 @@ def test_month_summary_counts_net_of_exercise():
     net = month_summary(meals, 2000, 2026, 11, date(2026, 11, 26), timezone.utc, {day.date(): 500})
     assert plain["days_over"] == 1
     assert net["days_over"] == 0 and net["days_on_target"] == 1   # 2,500 - 500 = 2,000
+
+
+def test_target_alerts():
+    from dashboard import target_alerts
+    assert target_alerts("maintain", 70, 65, None) == []
+    assert target_alerts("lose", 70, None, None) == []
+    below = target_alerts("lose", 63, 65, None)
+    assert below[0]["code"] == "past_target" and "2.0" in below[0]["title"]
+    assert target_alerts("lose", 65.3, 65, None)[0]["code"] == "target_reached"
+    fast = target_alerts("lose", 72, 65, {"behind_kg": -2.0})
+    assert fast[0]["code"] == "ahead_of_plan" and fast[0]["level"] == "danger"
+    assert target_alerts("lose", 72, 65, {"behind_kg": -1.0}) == []      # เร็วกว่าแผนนิดหน่อย ไม่เตือน
+    assert target_alerts("gain", 67, 65, None)[0]["code"] == "past_target"
+
+
+def test_weight_loss_fast_levels():
+    # -1.2 กก./สัปดาห์: เกินที่แนะนำ (1 กก.) แต่ยังไม่ถึงระดับอันตราย (1.4 กก.)
+    w = [(at(TODAY - timedelta(days=14)), 70.0), (at(TODAY), 67.6)]
+    c = codes(build_alerts([], w, 1650, 1500, "male", "lose", TODAY, TZ))
+    assert "weight_loss_fast" in c and "weight_loss_too_fast" not in c
+    # -1.0 กก./สัปดาห์ พอดีเกณฑ์ = ปลอดภัย
+    w = [(at(TODAY - timedelta(days=14)), 70.0), (at(TODAY), 68.0)]
+    c = codes(build_alerts([], w, 1650, 1500, "male", "lose", TODAY, TZ))
+    assert "weight_loss_safe" in c
+
+
+def test_fat_free_mass_janmahasatian():
+    from dashboard import fat_free_mass
+    # ชาย 70 กก. 175 ซม. (BMI 22.86): 648,900 / (6680 + 4,937) ≈ 55.9 กก.
+    assert abs(fat_free_mass("male", 70, 175) - 55.86) < 0.05
+    # หญิง 60 กก. 160 ซม. (BMI 23.44): 556,200 / (8780 + 5,719) ≈ 38.4 กก.
+    assert abs(fat_free_mass("female", 60, 160) - 38.36) < 0.05
+    assert fat_free_mass(None, 70, 175) is None
+
+
+def two_meals(d: date, kcal_each: float) -> list[Meal]:
+    return [meal(d, kcal_each, meal_type="breakfast", hour=8), meal(d, kcal_each, meal_type="dinner", hour=19)]
+
+
+def test_low_energy_availability_alert():
+    # ชาย 70 กก. 175 ซม. FFM ≈ 56 กก. ⇒ EA < 30 เมื่อ (กิน - เผา) < ~1,680 kcal
+    d1, d2 = TODAY - timedelta(days=1), TODAY - timedelta(days=2)
+    meals = two_meals(d1, 900) + two_meals(d2, 900)          # กินวันละ 1,800
+    burned = {d1: 600.0, d2: 600.0}                            # เหลือ 1,200 ⇒ EA ≈ 21
+    r = build_alerts(meals, [], 2500, 1650, "male", "maintain", TODAY, TZ, burned,
+                     weight_kg=70, height_cm=175)
+    assert "low_energy_availability" in codes(r)
+    # วันเดียวยังไม่เตือน
+    r = build_alerts(meals, [], 2500, 1650, "male", "maintain", TODAY, TZ, {d1: 600.0},
+                     weight_kg=70, height_cm=175)
+    assert "low_energy_availability" not in codes(r)
+
+
+def test_low_energy_ignores_incomplete_logs_and_today():
+    d1, d2 = TODAY - timedelta(days=1), TODAY - timedelta(days=2)
+    # บันทึกอาหารแค่มื้อเดียว = อาจบันทึกไม่ครบ ไม่นับ
+    meals = [meal(d1, 900), meal(d2, 900)]
+    r = build_alerts(meals, [], 2500, 1650, "male", "maintain", TODAY, TZ, {d1: 600.0, d2: 600.0},
+                     weight_kg=70, height_cm=175)
+    assert "low_energy_availability" not in codes(r)
+    # วันนี้ยังไม่จบวัน ไม่นับ
+    meals = two_meals(TODAY, 300) + two_meals(d1, 300)
+    r = build_alerts(meals, [], 2500, 1650, "male", "maintain", TODAY, TZ, {TODAY: 1500.0, d1: 1500.0},
+                     weight_kg=70, height_cm=175)
+    assert "low_energy_availability" not in codes(r)
+    # ไม่มีส่วนสูง/เพศ = คำนวณ FFM ไม่ได้ ไม่เตือน
+    meals = two_meals(d1, 300) + two_meals(d2, 300)
+    r = build_alerts(meals, [], 2500, 1650, None, "maintain", TODAY, TZ, {d1: 1500.0, d2: 1500.0})
+    assert "low_energy_availability" not in codes(r)
+
+
+def test_low_energy_skips_people_eating_to_their_diet_plan():
+    # เป้าลดน้ำหนักของแอป 1,500 kcal: เกณฑ์ = min(30 x 55.9 ≈ 1,676, 1,500 - 10% = 1,350) = 1,350
+    d1, d2 = TODAY - timedelta(days=1), TODAY - timedelta(days=2)
+    meals = two_meals(d1, 900) + two_meals(d2, 900)          # กิน 1,800 เผา 400 = สุทธิ 1,400 (ตามแผน)
+    r = build_alerts(meals, [], 1500, 1650, "male", "lose", TODAY, TZ, {d1: 400.0, d2: 400.0},
+                     weight_kg=70, height_cm=175)
+    assert "low_energy_availability" not in codes(r)
+    # ไม่กินคืนเลย: กิน 1,800 เผา 900 = สุทธิ 900 ต่ำกว่าแผนมาก ⇒ เตือน
+    r = build_alerts(meals, [], 1500, 1650, "male", "lose", TODAY, TZ, {d1: 900.0, d2: 900.0},
+                     weight_kg=70, height_cm=175)
+    assert "low_energy_availability" in codes(r)
+
+
+def test_today_exercise_extreme_and_low_energy():
+    # เผา 7,313 kcal วันนี้ ยังไม่ได้กิน, เป้า 2,535 ⇒ แดง (เกินเป้าทั้งวัน) + ส้ม (ต้องกินเพิ่ม)
+    r = build_alerts([], [], 2535, 1800, "male", "maintain", TODAY, TZ, {TODAY: 7313.0},
+                     weight_kg=70, height_cm=175)
+    c = codes(r)
+    assert "today_exercise_extreme" in c and "today_low_energy" in c
+    assert r["alerts"][0]["code"] == "today_exercise_extreme"     # แดงขึ้นก่อน
+    # ต้องกินอีก = เกณฑ์ (min(1,676, 2,281.5) = 1,676) - (0 - 7,313) ≈ 8,989
+    low = next(a for a in r["alerts"] if a["code"] == "today_low_energy")
+    assert "8,989" in low["title"]
+
+
+def test_today_low_energy_threshold_and_clears_after_eating():
+    # เผาแค่ 300 kcal (ไม่ถึง 500) ⇒ ไม่เตือน
+    r = build_alerts([], [], 2535, 1800, "male", "maintain", TODAY, TZ, {TODAY: 300.0},
+                     weight_kg=70, height_cm=175)
+    assert "today_low_energy" not in codes(r)
+    # เผา 600 ยังไม่กิน ⇒ เตือน, กินแล้ว 2,400 (สุทธิ 1,800 ≥ 1,676) ⇒ หาย
+    r = build_alerts([], [], 2535, 1800, "male", "maintain", TODAY, TZ, {TODAY: 600.0},
+                     weight_kg=70, height_cm=175)
+    assert "today_low_energy" in codes(r)
+    r = build_alerts(two_meals(TODAY, 1200), [], 2535, 1800, "male", "maintain", TODAY, TZ, {TODAY: 600.0},
+                     weight_kg=70, height_cm=175)
+    assert "today_low_energy" not in codes(r)

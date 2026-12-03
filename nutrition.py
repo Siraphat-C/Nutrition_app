@@ -120,6 +120,17 @@ def check_target(weight: float, height: float, goal: str, target_weight: float, 
     return None
 
 
+def target_reached(goal: str, weight: float, target_weight: float | None) -> bool:
+    """ถึงน้ำหนักเป้าหมายแล้วหรือเลยไปแล้ว (ลด: น้ำหนัก <= เป้า, เพิ่ม: น้ำหนัก >= เป้า)"""
+    if target_weight is None:
+        return False
+    if goal == "lose":
+        return weight <= target_weight
+    if goal == "gain":
+        return weight >= target_weight
+    return False
+
+
 def target_applies(goal: str, weight: float, target_weight: float | None, days_left: int | None) -> bool:
     """ใช้น้ำหนักเป้าหมายคำนวณได้ไหม (ยังไม่ถึงวันครบกำหนด และทิศทางยังตรงกับเป้าหมาย)"""
     if target_weight is None or days_left is None or days_left <= 0:
@@ -180,7 +191,8 @@ def calculate_daily_requirement(
     target_days: int | None = None,
 ) -> DailyRequirement:
     """target_weight + target_days (จำนวนวันที่เหลือถึงวันเป้าหมาย) = คำนวณจากน้ำหนักเป้าหมาย
-    ไม่ส่ง หรือเป้าหมายหมดอายุ/ไม่ตรงทิศทาง = ใช้ค่าคงที่ GOAL_ADJUSTMENTS"""
+    ถึงเป้าแล้ว = กินแบบรักษาน้ำหนัก (ปรับ 0)
+    ไม่ส่ง หรือเลยวันครบกำหนดแต่ยังไม่ถึงเป้า = ใช้ค่าคงที่ GOAL_ADJUSTMENTS"""
     if gender not in MIN_CALORIES:
         raise ValueError("gender must be 'male' or 'female'")
     if activity_level not in ACTIVITY_FACTORS:
@@ -192,7 +204,10 @@ def calculate_daily_requirement(
     gender_constant = 5 if gender == "male" else -161
     bmr = 10 * weight + 6.25 * height - 5 * age + gender_constant
     tdee = bmr * ACTIVITY_FACTORS[activity_level]
-    if target_applies(goal, weight, target_weight, target_days):
+    if target_reached(goal, weight, target_weight):
+        # ถึงเป้าแล้ว: กินแบบรักษาน้ำหนักจนกว่าผู้ใช้จะเลือกรักษาน้ำหนักหรือตั้งเป้าใหม่
+        adjustment = 0
+    elif target_applies(goal, weight, target_weight, target_days):
         adjustment = (target_weight - weight) * KCAL_PER_KG / target_days
         adjustment = max(-MAX_DAILY_ADJUSTMENT, min(MAX_DAILY_ADJUSTMENT, adjustment))
     else:

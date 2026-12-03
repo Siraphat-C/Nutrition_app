@@ -1,8 +1,11 @@
 """
 แคลอรี่ที่เผาผลาญจากการออกกำลังกาย (คำนวณล้วน ไม่แตะฐานข้อมูล ทดสอบได้)
 
-สูตร: kcal = MET x น้ำหนักตัว (กก.) x เวลา (ชั่วโมง)
+สูตร: kcal = (MET - 1) x น้ำหนักตัว (กก.) x เวลา (ชั่วโมง)
   1 MET = พลังงานตอนนั่งพัก ประมาณ 1 kcal ต่อน้ำหนักตัว 1 กก. ต่อชั่วโมง
+  ลบ 1 ออก = นับเฉพาะพลังงานที่ใช้ "เพิ่ม" จากตอนพัก เพราะพลังงานตอนพักอยู่ใน TDEE (แคลต่อวัน) แล้ว
+  ไม่ลบ = นับซ้ำ แอปจะให้กินคืนมากเกินจริง
+  (ตรงกับนิยาม exercise energy expenditure ของ IOC REDs: พลังงานที่ใช้เพิ่มจากกิจกรรมปกติ)
 
 ค่า MET มาจาก 2024 Adult Compendium of Physical Activities
   Herrmann SD, et al. J Sport Health Sci. 2024;13(1):6-12. doi:10.1016/j.jshs.2023.10.010
@@ -51,10 +54,10 @@ ACTIVITIES: dict[str, Activity] = {a.key: a for a in [
 
 
 def calories_burned(met: float, weight_kg: float, minutes: float) -> float:
-    """kcal = MET x น้ำหนัก (กก.) x ชั่วโมง"""
-    if met <= 0 or weight_kg <= 0 or minutes <= 0:
-        raise ValueError("MET, น้ำหนัก และเวลาต้องมากกว่า 0")
-    return round(met * weight_kg * minutes / 60, 2)
+    """kcal ที่ใช้เพิ่มจากตอนพัก = (MET - 1) x น้ำหนัก (กก.) x ชั่วโมง"""
+    if met <= 1 or weight_kg <= 0 or minutes <= 0:
+        raise ValueError("MET ต้องมากกว่า 1 และน้ำหนัก เวลาต้องมากกว่า 0")
+    return round((met - 1) * weight_kg * minutes / 60, 2)
 
 
 def activity_list() -> list[dict]:
