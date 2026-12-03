@@ -153,6 +153,19 @@ class ApiClient {
         'is_manual_weight': isManualWeight,
       }));
 
+  /// แนบรูปอาหารกับมื้อที่บันทึกแล้ว (backend ย่อรูปและเก็บแบบส่วนตัว)
+  Future<void> uploadLogImage(int logId, Uint8List bytes, String filename) async {
+    final request = http.MultipartRequest('POST', _uri('/api/logs/$logId/image'))
+      ..headers.addAll(_headers(json: false))
+      ..files.add(http.MultipartFile.fromBytes(
+        'file',
+        bytes,
+        filename: filename,
+        contentType: _imageType(filename),
+      ));
+    await _send(request.send().then(http.Response.fromStream));
+  }
+
   Future<void> deleteLog(int logId) => _send(
       http.delete(_uri('/api/logs/$logId'), headers: _headers(json: false)));
 

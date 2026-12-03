@@ -1101,44 +1101,123 @@ class _MealRow extends StatelessWidget {
     }
   }
 
+  /// กดที่แถว: ดูรูปใหญ่และรายละเอียดของมื้อ
+  void _showDetail(BuildContext context) {
+    final kcal = meal.calories;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (meal.imageUrl != null) ...[
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(16),
+                  child: AspectRatio(
+                    aspectRatio: 4 / 3,
+                    child: _MealImage(url: meal.imageUrl!, fallback: const Icon(Icons.restaurant, size: 48, color: kMuted)),
+                  ),
+                ),
+                const SizedBox(height: 14),
+              ],
+              Text(meal.foodName, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: kInk)),
+              const SizedBox(height: 4),
+              Text('${mealLabel(meal.mealType)} · ${fmtTime(meal.loggedAt)}',
+                  style: const TextStyle(fontSize: 14, color: kMuted)),
+              const SizedBox(height: 8),
+              Text(kcal == null ? 'ไม่มีข้อมูลแคลอรี่' : 'ประมาณ ${fmtInt(kcal)} kcal',
+                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, color: kcal == null ? kMuted : kGreenText)),
+              const SizedBox(height: 16),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(foregroundColor: kRedText),
+                onPressed: () {
+                  Navigator.pop(sheet);
+                  _confirmDelete(context);
+                },
+                icon: const Icon(Icons.delete_outline),
+                label: const Text('ลบมื้อนี้'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final color = kMealColors[meal.mealType] ?? kGreen;
     final kcal = meal.calories;
-    return Row(
-      children: [
-        Container(
-          width: 52,
-          height: 52,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(color: color.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(14)),
-          child: Text(fmtTime(meal.loggedAt),
-              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kInk)),
+    final timeBox = Center(
+      child: Text(fmtTime(meal.loggedAt),
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w700, color: kInk)),
+    );
+    // Material โปร่งใส: ให้เห็นเอฟเฟกต์ตอนกด (AppCard เป็น Container สีขาว จะบังเอฟเฟกต์ของ Scaffold)
+    return Material(
+      type: MaterialType.transparency,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () => _showDetail(context),
+        child: Row(
+          children: [
+            // รูปอาหารที่ถ่ายไว้ ถ้าไม่มีรูป (มื้อเก่า) หรือโหลดไม่ได้ แสดงเวลาแทน
+            Container(
+              width: 52,
+              height: 52,
+              clipBehavior: Clip.antiAlias,
+              decoration: BoxDecoration(color: color.withValues(alpha: 0.12), borderRadius: BorderRadius.circular(14)),
+              child: meal.imageUrl == null ? timeBox : _MealImage(url: meal.imageUrl!, fallback: timeBox),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(meal.foodName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kInk)),
+                  Text('${mealLabel(meal.mealType)} · ${fmtTime(meal.loggedAt)}',
+                      style: const TextStyle(fontSize: 12, color: kMuted)),
+                ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(kcal == null ? 'ไม่มีข้อมูล' : '${fmtInt(kcal)} kcal',
+                style: TextStyle(
+                    fontSize: kcal == null ? 12 : 15, fontWeight: FontWeight.w700, color: kcal == null ? kMuted : kInk)),
+            IconButton(
+              tooltip: 'ลบมื้อนี้',
+              onPressed: () => _confirmDelete(context),
+              icon: const Icon(Icons.delete_outline, color: kMuted, size: 20),
+            ),
+          ],
         ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(meal.foodName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kInk)),
-              Text('${mealLabel(meal.mealType)} · ${fmtInt(meal.grams)} กรัม',
-                  style: const TextStyle(fontSize: 12, color: kMuted)),
-            ],
-          ),
-        ),
-        const SizedBox(width: 8),
-        Text(kcal == null ? 'ไม่มีข้อมูล' : fmtInt(kcal),
-            style: TextStyle(
-                fontSize: kcal == null ? 12 : 15, fontWeight: FontWeight.w700, color: kcal == null ? kMuted : kInk)),
-        IconButton(
-          tooltip: 'ลบมื้อนี้',
-          onPressed: () => _confirmDelete(context),
-          icon: const Icon(Icons.delete_outline, color: kMuted, size: 20),
-        ),
-      ],
+      ),
+    );
+  }
+}
+
+/// รูปอาหารจากลิงก์ชั่วคราว ระหว่างโหลดแสดงวงหมุน โหลดไม่ได้ (เช่น ลิงก์หมดอายุ) แสดง fallback
+class _MealImage extends StatelessWidget {
+  final String url;
+  final Widget fallback;
+  const _MealImage({required this.url, required this.fallback});
+
+  @override
+  Widget build(BuildContext context) {
+    return Image.network(
+      url,
+      fit: BoxFit.cover,
+      loadingBuilder: (context, child, progress) => progress == null
+          ? child
+          : const Center(child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2))),
+      errorBuilder: (context, error, stack) => Center(child: fallback),
     );
   }
 }
