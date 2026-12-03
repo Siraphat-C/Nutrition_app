@@ -6,6 +6,14 @@ import 'package:nutrition_app/main.dart';
 import 'package:nutrition_app/util.dart';
 
 void main() {
+  test('nameInitial ข้ามสระหน้าให้ได้พยัญชนะ', () {
+    expect(nameInitial('โป๊ง'), 'ป');
+    expect(nameInitial('ไก่'), 'ก');
+    expect(nameInitial('สมชาย'), 'ส');
+    expect(nameInitial('pong'), 'P');
+    expect(nameInitial('  '), '?');
+  });
+
   test('thaiFoodName ใช้ชื่อไทยจากฐานข้อมูลก่อน', () {
     expect(thaiFoodName('khao_pad_kai', 'ข้าวผัดไก่'), 'ข้าวผัดไก่');
     expect(thaiFoodName('khao_man_kai'), 'ข้าวมันไก่'); // ชื่อสำรองตอนยังไม่มี food_name_th

@@ -97,3 +97,13 @@ const kDangerLossKgPerWeek = 1.4;
   if (perWeek <= kSafeLossKgPerWeek) return null;
   return (perWeek > kDangerLossKgPerWeek, perWeek);
 }
+
+/// ตัวอักษรแรกของชื่อสำหรับรูปโปรไฟล์ ข้ามสระหน้า (เ แ โ ใ ไ) ให้ได้พยัญชนะ เช่น "โป๊ง" ได้ "ป"
+String nameInitial(String name) {
+  final t = name.trim();
+  for (final r in t.runes) {
+    if (r >= 0x0E40 && r <= 0x0E44) continue;
+    return String.fromCharCode(r).toUpperCase();
+  }
+  return t.isEmpty ? '?' : String.fromCharCode(t.runes.first).toUpperCase();
+}
