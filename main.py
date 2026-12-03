@@ -25,6 +25,7 @@ from dashboard import ALERT_ORDER, Meal, build_alerts, local_day, month_summary,
 from exercise import ACTIVITIES, MAX_MINUTES, MIN_MINUTES, activity_list, calories_burned
 from food_sync import display_name, missing_classes, model_class_names
 from image_quality import ISSUE_TEXT, TOP_CANDIDATES, assess, prediction_status
+from meal_images import BUCKET as MEAL_IMAGE_BUCKET, SIGNED_URL_SECONDS, batches, image_path, signed_url_of, to_jpeg
 from nutrition import (
     KCAL_PER_KG,
     MAX_TARGET_WEEKS,
@@ -162,6 +163,8 @@ HAS_TARGET_WEIGHT = ColumnCheck("user_profiles", "target_weight", "007_target_we
 HAS_TARGET_PROGRESS = ColumnCheck("user_profiles", "target_start_weight", "008_target_progress.sql")
 # เวลาที่เปลี่ยนเป้าหมายล่าสุด (migration 009) ใช้นับน้ำหนักเทียบกับเป้าหมายใหม่เท่านั้น
 HAS_GOAL_SET_AT = ColumnCheck("user_profiles", "goal_set_at", "009_goal_set_at.sql")
+# รูปอาหารของแต่ละมื้อ (migration 010: คอลัมน์ saved_menu.image_path + bucket meal-images)
+HAS_MEAL_IMAGES = ColumnCheck("saved_menu", "image_path", "010_meal_images.sql")
 
 
 def sync_foods_with_model() -> list[str]:
@@ -851,8 +854,8 @@ def logout(current_user: dict = Depends(get_current_user)):
 # ==========================================
 # API 6: วิเคราะห์ภาพอาหาร
 # ==========================================
-@app.post("/api/analyze", tags=["อาหาร"])
-def analyze_food(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+def read_upload_image(file: UploadFile) -> Image.Image:
+    """อ่านรูปที่อัปโหลด (ไม่เกิน 10 MB และความละเอียดไม่เกินที่กำหนด)"""
     if not (file.content_type or "").startswith("image/"):
         raise HTTPException(status_code=400, detail="กรุณาอัปโหลดไฟล์รูปภาพ")
 
@@ -865,9 +868,15 @@ def analyze_food(file: UploadFile = File(...), current_user: dict = Depends(get_
         # เช็กขนาดก่อนแปลงรูป (ไฟล์เล็กแต่ภาพใหญ่มากจะกินหน่วยความจำหลาย GB)
         if image.width * image.height > MAX_IMAGE_PIXELS:
             raise HTTPException(status_code=413, detail="ภาพมีความละเอียดสูงเกินไป")
-        image = image.convert("RGB")
+        image.load()
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError):
         raise HTTPException(status_code=400, detail="ไม่สามารถอ่านไฟล์รูปภาพได้")
+    return image
+
+
+@app.post("/api/analyze", tags=["อาหาร"])
+def analyze_food(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
+    image = read_upload_image(file).convert("RGB")
 
     # ตรวจคุณภาพรูปก่อน (เบลอ มืด สว่างจ้า เล็กเกินไป) ยังวิเคราะห์ต่อ แต่แอปจะบอกให้ถ่ายใหม่
     quality = assess(image)
@@ -933,9 +942,37 @@ def utc_bounds(first_day: date, last_day: date) -> tuple[str, str]:
     return start.astimezone(timezone.utc).strftime(fmt), end.astimezone(timezone.utc).strftime(fmt)
 
 
+def meal_select() -> str:
+    return MEAL_SELECT + (", image_path" if HAS_MEAL_IMAGES else "")
+
+
+def with_image_urls(rows: list[dict]) -> list[dict]:
+    """แทน image_path ด้วย image_url (ลิงก์ชั่วคราว 1 ชั่วโมง) ถ้าสร้างลิงก์ไม่ได้ มื้อยังแสดงได้ แค่ไม่มีรูป"""
+    paths = [r["image_path"] for r in rows if r.get("image_path")]
+    urls: dict[str, str | None] = {}
+    if paths:
+        try:
+            signed = supabase.storage.from_(MEAL_IMAGE_BUCKET).create_signed_urls(paths, SIGNED_URL_SECONDS)
+            urls = {item.get("path"): signed_url_of(item) for item in signed}
+        except Exception:
+            logger.exception("สร้างลิงก์รูปอาหารไม่ได้ ตรวจว่ารัน supabase/migrations/010_meal_images.sql แล้ว")
+    for r in rows:
+        r["image_url"] = urls.get(r.pop("image_path", None))
+    return rows
+
+
+def remove_meal_images(paths: list[str]) -> None:
+    """ลบรูปใน Storage (ลบไม่ได้ก็แค่บันทึก log ไม่ทำให้การลบมื้อหรือบัญชีล้มเหลว)"""
+    for batch in batches([p for p in paths if p]):
+        try:
+            supabase.storage.from_(MEAL_IMAGE_BUCKET).remove(batch)
+        except Exception:
+            logger.exception("ลบรูปอาหารใน Storage ไม่ได้: %s", batch)
+
+
 def fetch_meals(user_id: int, first_day: date, last_day: date) -> list[dict]:
     start, end = utc_bounds(first_day, last_day)
-    return supabase.table("saved_menu").select(MEAL_SELECT) \
+    return supabase.table("saved_menu").select(meal_select()) \
         .eq("user_id", user_id) \
         .gte("saved_at", start) \
         .lt("saved_at", end) \
@@ -974,14 +1011,14 @@ def create_food_log(log: FoodLogRequest, current_user: dict = Depends(get_curren
         "total_calories": round(per_100g * log.weight / 100, 2),
     }
     saved = supabase.table("saved_menu").insert(data).execute().data[0]
-    result = supabase.table("saved_menu").select(MEAL_SELECT).eq("saved_menu_id", saved["saved_menu_id"]).execute()
-    return ok("บันทึกมื้ออาหารสำเร็จ", result.data[0])
+    result = supabase.table("saved_menu").select(meal_select()).eq("saved_menu_id", saved["saved_menu_id"]).execute()
+    return ok("บันทึกมื้ออาหารสำเร็จ", with_image_urls(result.data)[0])
 
 
 @app.get("/api/logs/today", tags=["อาหาร"])
 def get_today_logs(current_user: dict = Depends(get_current_user)):
     today = today_local()
-    return ok("ดึงข้อมูลสำเร็จ", fetch_meals(current_user["user_id"], today, today))
+    return ok("ดึงข้อมูลสำเร็จ", with_image_urls(fetch_meals(current_user["user_id"], today, today)))
 
 
 @app.get("/api/logs", tags=["อาหาร"])
@@ -994,7 +1031,7 @@ def get_logs(
         raise HTTPException(status_code=422, detail="วันสุดท้ายต้องไม่อยู่ก่อนวันแรก")
     if (end - start).days + 1 > MAX_LOG_RANGE_DAYS:
         raise HTTPException(status_code=422, detail=f"ดึงได้ครั้งละไม่เกิน {MAX_LOG_RANGE_DAYS} วัน")
-    return ok("ดึงข้อมูลสำเร็จ", fetch_meals(current_user["user_id"], start, end))
+    return ok("ดึงข้อมูลสำเร็จ", with_image_urls(fetch_meals(current_user["user_id"], start, end)))
 
 
 @app.delete("/api/logs/{log_id}", tags=["อาหาร"])
@@ -1005,7 +1042,35 @@ def delete_log(log_id: int = PathParam(gt=0, le=INT4_MAX), current_user: dict = 
         .execute()
     if not result.data:
         raise HTTPException(status_code=404, detail="ไม่พบมื้ออาหารนี้")
+    remove_meal_images([result.data[0].get("image_path")])
     return ok("ลบมื้ออาหารสำเร็จ")
+
+
+@app.post("/api/logs/{log_id}/image", tags=["อาหาร"])
+def upload_log_image(
+    file: UploadFile = File(...),
+    log_id: int = PathParam(gt=0, le=INT4_MAX),
+    current_user: dict = Depends(get_current_user),
+):
+    """แนบรูปอาหารกับมื้อที่บันทึกแล้ว (ย่อเหลือด้านยาว 640px เก็บใน bucket ส่วนตัว ส่งรูปซ้ำ = แทนรูปเดิม)"""
+    if not HAS_MEAL_IMAGES:
+        raise HTTPException(status_code=503, detail="ยังเก็บรูปไม่ได้ ให้รัน supabase/migrations/010_meal_images.sql")
+    user_id = current_user["user_id"]
+    rows = supabase.table("saved_menu").select("saved_menu_id") \
+        .eq("saved_menu_id", log_id).eq("user_id", user_id).execute().data
+    if not rows:
+        raise HTTPException(status_code=404, detail="ไม่พบมื้ออาหารนี้")
+
+    jpeg = to_jpeg(read_upload_image(file))
+    path = image_path(user_id, log_id)
+    try:
+        supabase.storage.from_(MEAL_IMAGE_BUCKET).upload(
+            path, jpeg, {"content-type": "image/jpeg", "upsert": "true"})
+    except Exception:
+        logger.exception("อัปโหลดรูปอาหารไม่ได้")
+        raise HTTPException(status_code=503, detail="บันทึกรูปไม่สำเร็จ ลองใหม่อีกครั้ง")
+    supabase.table("saved_menu").update({"image_path": path}).eq("saved_menu_id", log_id).execute()
+    return ok("บันทึกรูปอาหารสำเร็จ", {"log_id": log_id, **with_image_urls([{"image_path": path}])[0]})
 
 
 # ==========================================
@@ -1366,8 +1431,15 @@ def admin_delete_user(target_user_id: int = PathParam(gt=0, le=INT4_MAX), admin_
     if target_user_id == admin_user["user_id"]:
         raise HTTPException(status_code=400, detail="ไม่สามารถลบบัญชีของตัวเองได้")
 
+    # รูปอาหารอยู่ใน Storage ไม่ถูกลบตาม cascade ต้องจำไว้ก่อนแล้วลบเอง
+    image_paths = []
+    if HAS_MEAL_IMAGES:
+        image_paths = [r["image_path"] for r in supabase.table("saved_menu").select("image_path")
+                       .eq("user_id", target_user_id).not_.is_("image_path", "null").execute().data]
+
     # โปรไฟล์และประวัติการกินของผู้ใช้จะถูกลบตามไปด้วย (on delete cascade)
     result = supabase.table("users").delete().eq("user_id", target_user_id).execute()
     if not result.data:
         raise HTTPException(status_code=404, detail=f"ไม่พบบัญชีผู้ใช้รหัส {target_user_id}")
+    remove_meal_images(image_paths)
     return ok(f"ลบบัญชีผู้ใช้รหัส {target_user_id} สำเร็จ")
