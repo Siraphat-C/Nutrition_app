@@ -133,10 +133,15 @@ def month_summary(meals: list[Meal], goal: float | None, year: int, month: int,
     }
 
 
-def weight_rate_per_week(weights: list[tuple[datetime, float]], today: date, tz: tzinfo) -> float | None:
-    """อัตราเปลี่ยนน้ำหนัก (กก./สัปดาห์) จากจุดแรกถึงจุดล่าสุดใน 4 สัปดาห์ (None = ข้อมูลไม่พอ)"""
+def weight_rate_per_week(weights: list[tuple[datetime, float]], today: date, tz: tzinfo,
+                         since: datetime | None = None) -> float | None:
+    """อัตราเปลี่ยนน้ำหนัก (กก./สัปดาห์) จากจุดแรกถึงจุดล่าสุดใน 4 สัปดาห์ (None = ข้อมูลไม่พอ)
+    since = นับเฉพาะน้ำหนักหลังเวลานี้ (เช่น ตอนเปลี่ยนเป้าหมาย) โดยใช้น้ำหนักล่าสุดก่อนเวลานี้เป็นจุดเริ่ม"""
     window_start = today - timedelta(days=WEIGHT_WINDOW_DAYS)
     points = sorted((w for w in weights if local_day(w[0], tz) >= window_start), key=lambda w: w[0])
+    if since is not None:
+        before = [w for w in points if w[0] < since]
+        points = before[-1:] + [w for w in points if w[0] >= since]
     if len(points) < 2:
         return None
     (t0, kg0), (t1, kg1) = points[0], points[-1]
@@ -184,9 +189,11 @@ def build_alerts(meals: list[Meal], weights: list[tuple[datetime, float]], goal:
                  bmr: float | None, gender: str | None, goal_type: str | None,
                  today: date, tz: tzinfo,
                  burned_by_day: dict[date, float] | None = None,
-                 weight_kg: float | None = None, height_cm: float | None = None) -> dict:
+                 weight_kg: float | None = None, height_cm: float | None = None,
+                 goal_set_at: datetime | None = None) -> dict:
     """การ์ดเตือน + แคลอรี่ 7 วันล่าสุด (6 วันก่อน + วันนี้)
     burned_by_day = แคลอรี่ที่เผาผลาญจากการออกกำลังกายแต่ละวัน (วันตามเวลาไทย)
+    goal_set_at = เวลาที่เปลี่ยนเป้าหมายล่าสุด (None = ไม่ทราบ ใช้น้ำหนัก 4 สัปดาห์ทั้งหมด)
     last7: calories = สุทธิ (กิน - เผาผลาญ), eaten = กิน, burned = เผาผลาญ"""
     eaten = totals_by_day(meals, tz)
     burned = burned_by_day or {}
@@ -282,24 +289,30 @@ def build_alerts(meals: list[Meal], weights: list[tuple[datetime, float]], goal:
             "วันที่ออกกำลังกายให้กินเพิ่มจนถึงเป้า ถ้าบันทึกไม่ครบทุกมื้อ ตัวเลขนี้อาจต่ำกว่าความจริง",
         ))
 
+    # ลดเร็วเกิน = เรื่องความปลอดภัย เตือนเสมอไม่ว่าเป้าหมายไหน (ดูทั้ง 4 สัปดาห์ และช่วงหลังเปลี่ยนเป้า)
+    # เทียบกับเป้าหมาย (ขึ้นสวนทาง / ลดได้ปลอดภัย) = นับเฉพาะน้ำหนักหลังเปลี่ยนเป้าหมาย
+    # เช่น เพิ่มน้ำหนักจนถึงเป้าแล้วเปลี่ยนเป็นรักษาน้ำหนัก น้ำหนักที่ขึ้นช่วงก่อนไม่ถือว่าสวนทาง
     rate = weight_rate_per_week(weights, today, tz)
-    if rate is not None:
-        if rate < -DANGER_LOSS_KG_PER_WEEK:
-            alerts.append(_alert("danger", "weight_loss_too_fast",
-                                 f"น้ำหนักลดเร็วเกินไป {abs(rate):.1f} กก./สัปดาห์",
-                                 "ลดเกิน 1.4 กก./สัปดาห์ เสี่ยงนิ่วในถุงน้ำดีและเสียกล้ามเนื้อ "
-                                 "กินให้ถึงเป้าแคลอรี่ ถ้ายังลดเร็วแบบนี้ควรปรึกษาแพทย์"))
-        elif rate < -MAX_SAFE_LOSS_KG_PER_WEEK:
-            alerts.append(_alert("warning", "weight_loss_fast",
-                                 f"น้ำหนักลดเร็วกว่าที่แนะนำ {abs(rate):.1f} กก./สัปดาห์",
-                                 "ไม่ควรลดเกิน 1 กก./สัปดาห์ ลองเพิ่มพลังงานจากอาหารให้ใกล้เป้า"))
-        elif rate > FAST_GAIN_KG_PER_WEEK and goal_type in ("lose", "maintain"):
+    goal_rate = rate if goal_set_at is None else weight_rate_per_week(weights, today, tz, since=goal_set_at)
+    rates = [r for r in (rate, goal_rate) if r is not None]
+    fastest_loss = min(rates) if rates else None
+    if fastest_loss is not None and fastest_loss < -DANGER_LOSS_KG_PER_WEEK:
+        alerts.append(_alert("danger", "weight_loss_too_fast",
+                             f"น้ำหนักลดเร็วเกินไป {abs(fastest_loss):.1f} กก./สัปดาห์",
+                             "ลดเกิน 1.4 กก./สัปดาห์ เสี่ยงนิ่วในถุงน้ำดีและเสียกล้ามเนื้อ "
+                             "กินให้ถึงเป้าแคลอรี่ ถ้ายังลดเร็วแบบนี้ควรปรึกษาแพทย์"))
+    elif fastest_loss is not None and fastest_loss < -MAX_SAFE_LOSS_KG_PER_WEEK:
+        alerts.append(_alert("warning", "weight_loss_fast",
+                             f"น้ำหนักลดเร็วกว่าที่แนะนำ {abs(fastest_loss):.1f} กก./สัปดาห์",
+                             "ไม่ควรลดเกิน 1 กก./สัปดาห์ ลองเพิ่มพลังงานจากอาหารให้ใกล้เป้า"))
+    elif goal_rate is not None:
+        if goal_rate > FAST_GAIN_KG_PER_WEEK and goal_type in ("lose", "maintain"):
             alerts.append(_alert("warning", "weight_gain_fast",
-                                 f"น้ำหนักขึ้น {rate:.1f} กก./สัปดาห์",
+                                 f"น้ำหนักขึ้น {goal_rate:.1f} กก./สัปดาห์",
                                  "สวนทางกับเป้าหมาย ลองดูว่ามื้อไหนกินเกินบ่อย"))
-        elif goal_type == "lose" and -MAX_SAFE_LOSS_KG_PER_WEEK <= rate < 0:
+        elif goal_type == "lose" and -MAX_SAFE_LOSS_KG_PER_WEEK <= goal_rate < 0:
             alerts.append(_alert("good", "weight_loss_safe",
-                                 f"น้ำหนักลดลง {abs(rate):.1f} กก./สัปดาห์",
+                                 f"น้ำหนักลดลง {abs(goal_rate):.1f} กก./สัปดาห์",
                                  "อยู่ในเกณฑ์ปลอดภัย (ไม่เกิน 1 กก./สัปดาห์)"))
 
     alerts.sort(key=lambda a: ALERT_ORDER[a["level"]])

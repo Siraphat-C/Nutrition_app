@@ -160,6 +160,8 @@ class ColumnCheck:
 # น้ำหนักเป้าหมาย + วันครบกำหนด (migration 007) และน้ำหนักตอนเริ่มตั้งเป้า (migration 008)
 HAS_TARGET_WEIGHT = ColumnCheck("user_profiles", "target_weight", "007_target_weight.sql")
 HAS_TARGET_PROGRESS = ColumnCheck("user_profiles", "target_start_weight", "008_target_progress.sql")
+# เวลาที่เปลี่ยนเป้าหมายล่าสุด (migration 009) ใช้นับน้ำหนักเทียบกับเป้าหมายใหม่เท่านั้น
+HAS_GOAL_SET_AT = ColumnCheck("user_profiles", "goal_set_at", "009_goal_set_at.sql")
 
 
 def sync_foods_with_model() -> list[str]:
@@ -718,6 +720,8 @@ def update_profile(update: ProfileUpdate, current_user: dict = Depends(get_curre
     # เช็กเฉพาะตอนเลือกเป้าหมายใหม่ (บันทึกน้ำหนักอย่างเดียวไม่ถูกบล็อก)
     if "goal" in changes:
         check_goal_allowed(merged["weight"], merged["height"], merged["goal"])
+        if changes["goal"] != current.get("goal") and HAS_GOAL_SET_AT:
+            changes["goal_set_at"] = datetime.now(timezone.utc).isoformat()
     check_target_or_422(merged["weight"], merged["height"], merged["goal"],
                         changes.get("target_weight"), target_weeks)
     if target_weeks is not None:
@@ -755,6 +759,14 @@ def update_profile(update: ProfileUpdate, current_user: dict = Depends(get_curre
 
 def _as_float(value) -> float | None:
     return None if value is None else round(float(value), 2)
+
+
+def _as_datetime(value) -> datetime | None:
+    """เวลาจาก Supabase (timestamptz เป็นข้อความ) -> datetime ที่มีโซนเวลา"""
+    if not value:
+        return None
+    parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 @app.post("/api/profile/preview", tags=["ข้อมูลส่วนตัว"])
@@ -1130,6 +1142,7 @@ def dashboard_alerts(current_user: dict = Depends(get_current_user)):
         requirement.bmr if requirement else None,
         profile.get("gender"), profile.get("goal"), today, LOCAL_TZ, burned,
         weight_kg=_as_float(profile.get("weight")), height_cm=_as_float(profile.get("height")),
+        goal_set_at=_as_datetime(profile.get("goal_set_at")),
     )
     info = target_info(profile)
     if profile.get("target_weight") is not None and (info["target_active"] or info["target_reached"]):
