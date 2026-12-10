@@ -133,6 +133,15 @@ def month_summary(meals: list[Meal], goal: float | None, year: int, month: int,
     }
 
 
+def months_range(month: str, span: int) -> tuple[date, date]:
+    """ช่วงวันของกราฟน้ำหนัก: span เดือนย้อนหลังที่จบที่เดือน month (YYYY-MM)
+    เช่น ("2026-12", 3) -> 1 ต.ค. 2026 ถึง 31 ธ.ค. 2026"""
+    year, mon = int(month[:4]), int(month[5:])
+    last_day = date(year, mon, calendar.monthrange(year, mon)[1])
+    index = year * 12 + (mon - 1) - (span - 1)
+    return date(index // 12, index % 12 + 1, 1), last_day
+
+
 def weight_rate_per_week(weights: list[tuple[datetime, float]], today: date, tz: tzinfo,
                          since: datetime | None = None) -> float | None:
     """อัตราเปลี่ยนน้ำหนัก (กก./สัปดาห์) จากจุดแรกถึงจุดล่าสุดใน 4 สัปดาห์ (None = ข้อมูลไม่พอ)
