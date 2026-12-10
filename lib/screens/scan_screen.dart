@@ -25,6 +25,7 @@ class ScanScreen extends StatefulWidget {
 class _ScanScreenState extends State<ScanScreen> {
   final _picker = ImagePicker();
   Uint8List? _image;
+  double _imageAspect = 4 / 3; // กว้าง/สูง ของรูปที่เลือก (กรอบรูปใช้สัดส่วนนี้ จะได้เห็นทั้งจาน)
   String _imageName = 'meal.jpg';
   bool _analyzing = false;
   bool _saving = false;
@@ -32,33 +33,40 @@ class _ScanScreenState extends State<ScanScreen> {
 
   // ผลวิเคราะห์ (แก้ได้)
   double? _confidence;
-  String _status = 'ok';                     // ok | uncertain | bad_image (จาก backend)
+  bool? _confident;                          // จาก backend: ความมั่นใจถึงเกณฑ์ไหม (เกณฑ์อยู่ที่ backend ที่เดียว)
+  int? _scanId;                              // ส่งกลับตอนบันทึก ใช้นับสถิติว่าสแกนแล้วบันทึกจริง
+  String _status = 'ok';                     // ok | uncertain | bad_image | not_food (จาก backend)
+  String? _notFoodMessage;                   // เหตุผลที่ไม่ใช่รูปอาหาร: no_food | person (ไม่มีผลเมนู)
   List<String> _issueMessages = const [];    // เช่น "รูปเบลอ ถือกล้องให้นิ่งแล้วถ่ายใหม่"
-  List<Map<String, dynamic>> _candidates = const [];   // 3 อันดับแรกที่ AI คิดว่าใช่
   int? _foodId;
   String? _foodName;
   String? _foodNameTh;
   double? _per100g;
   String _meal = mealForNow();
 
-  List<Map<String, dynamic>>? _foods;
 
   Future<void> _pick(ImageSource source) async {
     try {
       final file = await _picker.pickImage(source: source, maxWidth: 1600, imageQuality: 85);
       if (file == null) return;
       final bytes = await file.readAsBytes();
+      final decoded = await decodeImageFromList(bytes);
+      final aspect = decoded.width / decoded.height;
+      decoded.dispose();
       setState(() {
         _image = bytes;
+        _imageAspect = aspect;
         _imageName = file.name;
         _error = null;
+        _notFoodMessage = null;
         _foodId = null;
         _foodName = null;
         _foodNameTh = null;
         _confidence = null;
+        _confident = null;
+        _scanId = null;
         _status = 'ok';
         _issueMessages = const [];
-        _candidates = const [];
         _per100g = null;
         _meal = mealForNow();
       });
@@ -78,14 +86,13 @@ class _ScanScreenState extends State<ScanScreen> {
         _foodName = r['food_name'] as String?;
         _foodNameTh = r['food_name_th'] as String?;
         _confidence = (r['confidence'] as num?)?.toDouble();
+        _confident = r['confident'] as bool?;
+        _scanId = (r['scan_id'] as num?)?.toInt();
         _foodId = (r['food_id'] as num?)?.toInt();
         _per100g = (r['calories_per_100g'] as num?)?.toDouble();
         _status = (r['status'] as String?) ?? 'ok';
+        _notFoodMessage = _status == 'not_food' ? ((r['reason'] as String?) ?? 'no_food') : null;
         _issueMessages = [for (final m in (r['issue_messages'] as List? ?? const [])) '$m'];
-        _candidates = [
-          for (final c in (r['candidates'] as List? ?? const []))
-            if (c is Map) Map<String, dynamic>.from(c),
-        ];
       });
     } on ApiException catch (e) {
       setState(() => _error = e.message);
@@ -93,65 +100,6 @@ class _ScanScreenState extends State<ScanScreen> {
       if (mounted) setState(() => _analyzing = false);
     }
   }
-
-  Future<void> _chooseOtherFood() async {
-    try {
-      _foods ??= await AppState.instance.api.foods();
-    } catch (e) {
-      if (mounted) showApiError(context, e);
-      return;
-    }
-    if (!mounted) return;
-    final picked = await showModalBottomSheet<Map<String, dynamic>>(
-      context: context,
-      showDragHandle: true,
-      builder: (context) => SafeArea(
-        child: ListView(
-          shrinkWrap: true,
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 0, 20, 8),
-              child: Text('เลือกเมนูที่ถูกต้อง', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700)),
-            ),
-            for (final f in _foods!)
-              ListTile(
-                title: Text(thaiFoodName(f['food_name'] as String?, f['food_name_th'])),
-                subtitle: Text(_kcalText((f['calories_per_100g'] as num?)?.toDouble())),
-                trailing: f['food_id'] == _foodId ? const Icon(Icons.check, color: kGreenDark) : null,
-                onTap: () => Navigator.of(context).pop(f),
-              ),
-          ],
-        ),
-      ),
-    );
-    if (picked != null) {
-      setState(() {
-        _foodId = (picked['food_id'] as num?)?.toInt();
-        _foodName = picked['food_name'] as String?;
-        _foodNameTh = picked['food_name_th'] as String?;
-        _per100g = (picked['calories_per_100g'] as num?)?.toDouble();
-        _confidence = null; // ผู้ใช้เลือกเอง
-        _status = 'ok';
-      });
-    }
-  }
-
-  /// เลือกจากตัวเลือกที่ AI เสนอ
-  void _pickCandidate(Map<String, dynamic> c) {
-    setState(() {
-      _foodId = (c['food_id'] as num?)?.toInt();
-      _foodName = c['food_name'] as String?;
-      _foodNameTh = c['food_name_th'] as String?;
-      _per100g = (c['calories_per_100g'] as num?)?.toDouble();
-      _confidence = null; // ผู้ใช้เลือกเอง
-      _status = 'ok';
-    });
-  }
-
-  /// แคลอรี่ต่อ 1 จานมาตรฐาน (ใช้ในรายการเลือกเมนูเอง)
-  static String _kcalText(double? per100) => (per100 == null || per100 <= 0)
-      ? 'ยังไม่มีข้อมูลแคลอรี่'
-      : 'ประมาณ ${fmtInt(per100 * kDefaultPlateGrams / 100)} kcal';
 
   double? get _kcal => (_per100g == null || _per100g! <= 0) ? null : _per100g! * kDefaultPlateGrams / 100;
 
@@ -162,12 +110,13 @@ class _ScanScreenState extends State<ScanScreen> {
     try {
       final imageSaved = await AppState.instance.addMeal(
           foodId: id, mealType: _meal, grams: kDefaultPlateGrams, manualWeight: false,
-          image: _image, imageName: _imageName);
+          image: _image, imageName: _imageName, scanId: _scanId);
       if (!mounted) return;
       showSnack(context, 'บันทึก${thaiFoodName(_foodName, _foodNameTh)} ใน${kMealThai[_meal]}แล้ว'
           '${imageSaved ? '' : ' (แต่บันทึกรูปไม่สำเร็จ)'}');
       setState(() {
         _image = null;
+        _scanId = null;
         _foodId = null;
         _foodName = null;
         _foodNameTh = null;
@@ -188,9 +137,9 @@ class _ScanScreenState extends State<ScanScreen> {
         const Text('สแกนอาหาร', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800, color: kInk)),
         const SizedBox(height: 2),
         const Text('ถ่ายให้เห็นทั้งจาน แสงพอ ไม่เบลอ', style: TextStyle(fontSize: 13, color: kMuted)),
-        const SizedBox(height: 14),
-        _ImageBox(image: _image, analyzing: _analyzing),
-        const SizedBox(height: 12),
+        const SizedBox(height: 16),
+        _ImageBox(image: _image, aspect: _imageAspect, analyzing: _analyzing),
+        const SizedBox(height: 16),
         Row(
           children: [
             Expanded(
@@ -200,7 +149,7 @@ class _ScanScreenState extends State<ScanScreen> {
                 label: const Text('ถ่ายรูป'),
               ),
             ),
-            const SizedBox(width: 10),
+            const SizedBox(width: 12),
             Expanded(
               child: OutlinedButton.icon(
                 onPressed: _analyzing ? null : () => _pick(ImageSource.gallery),
@@ -213,6 +162,10 @@ class _ScanScreenState extends State<ScanScreen> {
         if (_error != null) ...[
           const SizedBox(height: 12),
           AlertCard(level: AlertLevel.danger, title: 'วิเคราะห์ไม่สำเร็จ', detail: _error!),
+        ],
+        if (_notFoodMessage != null && !_analyzing) ...[
+          const SizedBox(height: 12),
+          _NotFoodCard(reason: _notFoodMessage!),
         ],
         if (_foodName != null && !_analyzing) ...[
           if (_issueMessages.isNotEmpty) ...[
@@ -244,7 +197,7 @@ class _ScanScreenState extends State<ScanScreen> {
 
   Widget _resultCard() {
     final conf = _confidence;
-    final low = conf != null && conf < 0.6;
+    final low = _confident == false;
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -275,41 +228,15 @@ class _ScanScreenState extends State<ScanScreen> {
             const Text('AI ไม่ค่อยแน่ใจ ตรวจดูว่าเมนูถูกไหม',
                 style: TextStyle(fontSize: 13, color: kOrangeText, fontWeight: FontWeight.w600)),
           ],
-          // AI ไม่มั่นใจหรือรูปมีปัญหา: เสนอ 3 อันดับแรกให้แตะเลือกได้ทันที
-          if (_status != 'ok' && _candidates.length > 1) ...[
-            const SizedBox(height: 10),
-            const Text('หรือเป็นเมนูไหนในนี้?', style: TextStyle(fontSize: 13, color: kMuted)),
-            const SizedBox(height: 6),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                for (final c in _candidates)
-                  ChoiceChip(
-                    label: Text('${thaiFoodName(c['food_name'] as String?, c['food_name_th'])} '
-                        '${(((c['confidence'] as num?) ?? 0) * 100).toStringAsFixed(0)}%'),
-                    selected: c['food_name'] == _foodName,
-                    onSelected: (_) => _pickCandidate(c),
-                  ),
-              ],
-            ),
-          ],
           if (_foodId == null) ...[
             const SizedBox(height: 10),
-            const Text('เมนูนี้ยังไม่มีในฐานข้อมูล เลือกเมนูอื่นก่อนบันทึก',
+            const Text('เมนูนี้ยังไม่มีในฐานข้อมูล จึงยังบันทึกไม่ได้',
                 style: TextStyle(fontSize: 13, color: kRedText, fontWeight: FontWeight.w600)),
           ] else if ((_per100g ?? 0) <= 0) ...[
             const SizedBox(height: 10),
-            const Text('เมนูนี้แอดมินยังไม่ได้ใส่แคลอรี่ เลือกเมนูอื่นก่อนบันทึก',
+            const Text('เมนูนี้แอดมินยังไม่ได้ใส่แคลอรี่ จึงยังบันทึกไม่ได้',
                 style: TextStyle(fontSize: 13, color: kRedText, fontWeight: FontWeight.w600)),
           ],
-          const SizedBox(height: 6),
-          TextButton.icon(
-            onPressed: _chooseOtherFood,
-            icon: const Icon(Icons.edit_outlined, size: 18, color: kGreenText),
-            label: const Text('ไม่ใช่เมนูนี้? เลือกเมนูอื่น',
-                style: TextStyle(color: kGreenText, fontWeight: FontWeight.w700)),
-          ),
         ],
       ),
     );
@@ -344,48 +271,104 @@ class _ScanScreenState extends State<ScanScreen> {
 
 class _ImageBox extends StatelessWidget {
   final Uint8List? image;
+  final double aspect; // กว้าง/สูง ของรูป
   final bool analyzing;
-  const _ImageBox({required this.image, required this.analyzing});
+  const _ImageBox({required this.image, required this.aspect, required this.analyzing});
+
+  // กรอบตามสัดส่วนรูปจริง: เห็นทั้งรูปโดยไม่ตัดขอบ จำกัดไม่ให้สูงหรือแบนเกินไป
+  static const _minAspect = 3 / 4; // รูปแนวตั้งของมือถือ
+  static const _maxAspect = 16 / 9;
 
   @override
   Widget build(BuildContext context) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(20),
-      child: AspectRatio(
-        aspectRatio: 4 / 3,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            if (image != null)
-              Image.memory(image!, fit: BoxFit.cover)
-            else
-              Container(
-                color: Colors.white,
-                child: const Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(Icons.restaurant_rounded, size: 52, color: kGreen),
-                    SizedBox(height: 10),
-                    Text('ยังไม่มีรูป', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kInk)),
-                    SizedBox(height: 2),
-                    Text('รองรับ 12 เมนูอาหารจานเดียว', style: TextStyle(fontSize: 12, color: kMuted)),
-                  ],
+    // กรอบขาวมีขอบใน: รูปไม่ชิดขอบจอและไม่ติดปุ่มด้านล่าง ดูสมดุลกว่าวางรูปเต็มความกว้าง
+    return Container(
+      padding: const EdgeInsets.all(6),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(22),
+        boxShadow: const [BoxShadow(color: Color(0x140F172A), blurRadius: 12, offset: Offset(0, 4))],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(16),
+        child: AspectRatio(
+          aspectRatio: image == null ? 4 / 3 : aspect.clamp(_minAspect, _maxAspect),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (image != null)
+                // กรอบมีสัดส่วนเท่ารูป จึงเห็นทั้งจานเต็มกรอบ (รูปที่สูงหรือแบนเกินจะมีขอบสีเทาเล็กน้อย)
+                ColoredBox(
+                  color: kSurface,
+                  child: Image.memory(image!, fit: BoxFit.contain),
+                )
+              else
+                Container(
+                  color: Colors.white,
+                  child: const Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Icon(Icons.restaurant_rounded, size: 52, color: kGreen),
+                      SizedBox(height: 10),
+                      Text('ยังไม่มีรูป', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kInk)),
+                      SizedBox(height: 2),
+                      Text('รองรับ 12 เมนูอาหารจานเดียว', style: TextStyle(fontSize: 12, color: kMuted)),
+                    ],
+                  ),
                 ),
-              ),
-            if (analyzing)
-              Container(
-                color: Colors.black.withValues(alpha: 0.45),
-                child: const Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    CircularProgressIndicator(color: Colors.white),
-                    SizedBox(height: 12),
-                    Text('AI กำลังวิเคราะห์…', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
-                  ],
+              if (analyzing)
+                Container(
+                  color: Colors.black.withValues(alpha: 0.45),
+                  child: const Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      CircularProgressIndicator(color: Colors.white),
+                      SizedBox(height: 12),
+                      Text('AI กำลังวิเคราะห์…', style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
+                    ],
+                  ),
                 ),
-              ),
-          ],
+            ],
+          ),
         ),
+      ),
+    );
+  }
+}
+
+/// รูปที่ไม่ใช่อาหาร: แจ้งให้ถ่ายใหม่ (ไม่ใช่เรื่องอันตราย จึงไม่ใช้ AlertCard ที่มีป้าย "อันตราย")
+class _NotFoodCard extends StatelessWidget {
+  final String reason; // no_food | person
+  const _NotFoodCard({required this.reason});
+
+  @override
+  Widget build(BuildContext context) {
+    final person = reason == 'person';
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: kOrangeBg,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: kOrangeText.withValues(alpha: 0.25)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(person ? Icons.face_retouching_off : Icons.no_food_outlined, color: kOrangeText, size: 28),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(person ? 'รูปนี้เป็นรูปคน' : 'ไม่พบอาหารในรูป',
+                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: kInk)),
+                const SizedBox(height: 4),
+                const Text('ถ่ายใหม่ให้เห็นจานอาหารชัดๆ แล้ว AI จะบอกเมนูและแคลอรี่ให้',
+                    style: TextStyle(fontSize: 13, color: kMuted, height: 1.4)),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }

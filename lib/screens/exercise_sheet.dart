@@ -93,7 +93,7 @@ class ExerciseCard extends StatelessWidget {
                     height: 40,
                     alignment: Alignment.center,
                     decoration: BoxDecoration(color: kOrangeBg, borderRadius: BorderRadius.circular(12)),
-                    child: Icon(activityIcon(e.activity), color: kOrangeText, size: 22),
+                    child: Icon(activityIcon(e.activity, e.icon), color: kOrangeText, size: 22),
                   ),
                   const SizedBox(width: 12),
                   Expanded(
@@ -141,8 +141,27 @@ class ExerciseCard extends StatelessWidget {
   }
 }
 
-/// ไอคอนของแต่ละกิจกรรม (คีย์ตรงกับ exercise.py ใน backend)
-IconData activityIcon(String key) => switch (key) {
+/// ชื่อไอคอนที่แอดมินเลือกได้ (ตรงกับ ICONS ใน backend exercise.py)
+const kActivityIcons = <String, IconData>{
+  'walk': Icons.directions_walk_rounded,
+  'run': Icons.directions_run_rounded,
+  'bike': Icons.directions_bike_rounded,
+  'swim': Icons.pool_rounded,
+  'soccer': Icons.sports_soccer_rounded,
+  'basketball': Icons.sports_basketball_rounded,
+  'racket': Icons.sports_tennis_rounded,
+  'volleyball': Icons.sports_volleyball_rounded,
+  'combat': Icons.sports_mma_rounded,
+  'yoga': Icons.self_improvement_rounded,
+  'dance': Icons.music_note_rounded,
+  'hike': Icons.hiking_rounded,
+  'fitness': Icons.fitness_center_rounded,
+};
+
+/// ไอคอนของกิจกรรม: ใช้ไอคอนที่แอดมินเลือก (icon) ถ้าไม่มี เดาจากคีย์เดิม
+IconData activityIcon(String key, [String? icon]) => kActivityIcons[icon] ?? _iconByKey(key);
+
+IconData _iconByKey(String key) => switch (key) {
       'walk' || 'walk_brisk' => Icons.directions_walk_rounded,
       'jogging' || 'running' => Icons.directions_run_rounded,
       'cycling_leisure' || 'cycling' || 'stationary_bike' => Icons.directions_bike_rounded,
@@ -290,7 +309,16 @@ class _ExerciseSheetState extends State<_ExerciseSheet> {
               hint: const Text('เลือกกิจกรรม'),
               items: [
                 for (final a in _activities)
-                  DropdownMenuItem(value: a, child: Text('${a.name} (MET ${a.met})')),
+                  DropdownMenuItem(
+                    value: a,
+                    child: Row(
+                      children: [
+                        Icon(activityIcon(a.key, a.icon), size: 20, color: kOrangeText),
+                        const SizedBox(width: 10),
+                        Expanded(child: Text('${a.name} (MET ${a.met})', overflow: TextOverflow.ellipsis)),
+                      ],
+                    ),
+                  ),
               ],
               onChanged: (a) => setState(() => _selected = a),
             ),

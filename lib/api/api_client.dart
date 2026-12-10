@@ -145,12 +145,15 @@ class ApiClient {
   }
 
   /// บันทึกมื้อ (weight = กรัม) คืนมื้อที่บันทึก มี log_id และ total_calories
-  Future<Map<String, dynamic>> createLog(int foodId, String mealType, double weight, bool isManualWeight) async =>
+  /// scanId = scan_id จากผล analyze (ใช้นับสถิติว่าสแกนแล้วบันทึกจริง) ไม่มีก็ไม่ต้องส่ง
+  Future<Map<String, dynamic>> createLog(int foodId, String mealType, double weight, bool isManualWeight,
+          {int? scanId}) async =>
       Map<String, dynamic>.from(await post('/api/logs', {
         'food_id': foodId,
         'meal_type': mealType,
         'weight': weight,
         'is_manual_weight': isManualWeight,
+        'scan_id': ?scanId,
       }));
 
   /// แนบรูปอาหารกับมื้อที่บันทึกแล้ว (backend ย่อรูปและเก็บแบบส่วนตัว)
@@ -176,7 +179,7 @@ class ApiClient {
 
   // ---------- ออกกำลังกาย ----------
 
-  /// [{key, name_th, met, compendium_code}]
+  /// [{key, name_th, met, compendium_code, icon, is_active}] เฉพาะที่เปิดใช้งาน
   Future<List<Map<String, dynamic>>> exerciseActivities() async {
     final data = await get('/api/exercise/activities');
     return (data as List).map((e) => Map<String, dynamic>.from(e)).toList();
@@ -240,9 +243,26 @@ class ApiClient {
   Future<void> adminDeleteFood(int foodId) =>
       _send(http.delete(_uri('/api/admin/foods/$foodId'), headers: _headers(json: false)));
 
+  /// กิจกรรมทั้งหมดรวมที่ปิดใช้งาน {items: [...], editable} editable = false ถ้ายังไม่ได้รัน migration 012
+  Future<Map<String, dynamic>> adminActivities() async =>
+      Map<String, dynamic>.from(await get('/api/admin/activities'));
+
+  /// fields: name_th, met, compendium_code, icon (รหัสกิจกรรม backend ตั้งให้เอง)
+  Future<void> adminCreateActivity(Map<String, dynamic> fields) => post('/api/admin/activities', fields);
+
+  /// fields: name_th, met, compendium_code, icon, is_active (ส่งเฉพาะที่แก้)
+  Future<void> adminUpdateActivity(String key, Map<String, dynamic> fields) =>
+      put('/api/admin/activities/$key', fields);
+
+  /// สถิติการสแกนย้อนหลัง days วัน (by_status, not_food_by_reason, save_rate, menus, confused_pairs, daily)
+  Future<Map<String, dynamic>> adminScanStats({int days = 30}) async =>
+      Map<String, dynamic>.from(await get('/api/admin/scan-stats', {'days': '$days'}));
+
   /// [{weight_log_id, weight, logged_at}]
-  Future<List<Map<String, dynamic>>> weightHistory({int days = 90}) async {
-    final data = await get('/api/weight/history', {'days': '$days'});
+  /// น้ำหนักย้อนหลัง: ใส่ month (YYYY-MM) = span เดือนที่จบที่เดือนนั้น, ไม่ใส่ = days วันล่าสุด
+  Future<List<Map<String, dynamic>>> weightHistory({int days = 90, String? month, int span = 1}) async {
+    final data = await get('/api/weight/history',
+        month == null ? {'days': '$days'} : {'month': month, 'span': '$span'});
     return (data as List).map((e) => Map<String, dynamic>.from(e)).toList();
   }
 }

@@ -60,6 +60,7 @@ class ExerciseLog {
   final int id;
   final String activity;
   final String name;
+  final String? icon;
   final int minutes;
   final double caloriesBurned;
   final DateTime loggedAt;
@@ -68,6 +69,7 @@ class ExerciseLog {
     required this.id,
     required this.activity,
     required this.name,
+    this.icon,
     required this.minutes,
     required this.caloriesBurned,
     required this.loggedAt,
@@ -77,6 +79,7 @@ class ExerciseLog {
         id: (j['exercise_log_id'] as num).toInt(),
         activity: '${j['activity']}',
         name: '${j['name_th'] ?? j['activity']}',
+        icon: j['icon'] as String?,
         minutes: (j['duration_minutes'] as num?)?.toInt() ?? 0,
         caloriesBurned: toDouble(j['calories_burned']) ?? 0,
         loggedAt: DateTime.tryParse('${j['logged_at']}')?.toLocal() ?? DateTime.now(),
@@ -88,10 +91,11 @@ class ExerciseActivity {
   final String key;
   final String name;
   final double met;
-  ExerciseActivity(this.key, this.name, this.met);
+  final String? icon;
+  ExerciseActivity(this.key, this.name, this.met, [this.icon]);
 
   factory ExerciseActivity.fromJson(Map<String, dynamic> j) =>
-      ExerciseActivity('${j['key']}', '${j['name_th']}', toDouble(j['met']) ?? 1);
+      ExerciseActivity('${j['key']}', '${j['name_th']}', toDouble(j['met']) ?? 1, j['icon'] as String?);
 }
 
 class DayTotal {
@@ -232,10 +236,13 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// โหลดใหม่ทุกครั้งที่เปิดหน้าออกกำลังกาย (แอดมินเพิ่ม/ปิดกิจกรรมได้) โหลดไม่ได้ใช้รายการเดิม
   Future<List<ExerciseActivity>> loadExerciseActivities() async {
-    if (exerciseActivities.isEmpty) {
+    try {
       final data = await api.exerciseActivities();
       exerciseActivities = data.map(ExerciseActivity.fromJson).toList();
+    } on ApiException {
+      if (exerciseActivities.isEmpty) rethrow;
     }
     return exerciseActivities;
   }
@@ -278,8 +285,9 @@ class AppState extends ChangeNotifier {
     required bool manualWeight,
     Uint8List? image,
     String imageName = 'meal.jpg',
+    int? scanId,
   }) async {
-    final saved = await api.createLog(foodId, mealType, grams, manualWeight);
+    final saved = await api.createLog(foodId, mealType, grams, manualWeight, scanId: scanId);
     var imageSaved = true;
     final logId = (saved['log_id'] as num?)?.toInt();
     if (image != null && logId != null) {

@@ -301,3 +301,11 @@ def test_fast_loss_still_warned_after_goal_change():
                (at(TODAY), 66.0)]
     r = build_alerts([], weights, 1650, 1500, "male", "maintain", TODAY, TZ, goal_set_at=changed)
     assert "weight_loss_too_fast" in codes(r)
+
+
+def test_months_range():
+    from dashboard import months_range
+    assert months_range("2026-12", 1) == (date(2026, 12, 1), date(2026, 12, 31))
+    assert months_range("2026-12", 3) == (date(2026, 10, 1), date(2026, 12, 31))
+    assert months_range("2026-02", 6) == (date(2025, 9, 1), date(2026, 2, 28))
+    assert months_range("2028-02", 1) == (date(2028, 2, 1), date(2028, 2, 29))

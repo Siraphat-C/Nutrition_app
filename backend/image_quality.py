@@ -84,13 +84,13 @@ def assess(image: Image.Image) -> Quality:
     return q
 
 
-# ความมั่นใจของ AI ต่ำกว่านี้ = ไม่ฟันธง ให้ผู้ใช้เลือกจากตัวเลือก (ทีมกำหนด ใช้ค่าเดียวกับที่แอปขึ้นสีส้มอยู่แล้ว)
+# ความมั่นใจของ AI ต่ำกว่านี้ = ไม่ฟันธง แอปเตือนให้ตรวจผล (ทีมกำหนด ใช้ค่าเดียวกับที่แอปขึ้นสีส้มอยู่แล้ว)
 CONFIDENT_MIN = 0.60
 TOP_CANDIDATES = 3
 
 
 def prediction_status(quality: Quality, confidence: float) -> str:
-    """bad_image = รูปมีปัญหา ควรถ่ายใหม่, uncertain = AI ไม่มั่นใจ ให้เลือกเอง, ok = ใช้ผลได้"""
+    """bad_image = รูปมีปัญหา ควรถ่ายใหม่, uncertain = AI ไม่มั่นใจ แอปเตือนให้ตรวจผล, ok = ใช้ผลได้"""
     if not quality.ok:
         return "bad_image"
     if confidence < CONFIDENT_MIN:
