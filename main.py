@@ -1048,7 +1048,7 @@ def analyze_food(file: UploadFile = File(...), current_user: dict = Depends(get_
     if status_ == "bad_image":
         message = "รูปไม่ชัด ผลอาจผิด แนะนำให้ถ่ายใหม่"
     elif status_ == "uncertain":
-        message = "AI ไม่แน่ใจ เลือกเมนูที่ถูกต้องจากตัวเลือก"
+        message = "AI ไม่ค่อยแน่ใจ ตรวจดูว่าเมนูถูกไหม"
     elif not has_calories:
         message = "วิเคราะห์สำเร็จ แต่ไม่พบข้อมูลแคลอรี่ของเมนูนี้ในฐานข้อมูล"
     else:
@@ -1064,7 +1064,7 @@ def analyze_food(file: UploadFile = File(...), current_user: dict = Depends(get_
         "issues": issues,                       # blurry | too_dark | too_bright | too_small | person
         "issue_messages": [issue_text[i] for i in issues],
         "food_prob": None if food_prob is None else round(food_prob, 4),
-        "candidates": candidates,               # 3 อันดับแรก ให้ผู้ใช้เลือกได้ทันที
+        "candidates": candidates,               # 3 อันดับแรก ใช้จดสถิติเมนูที่สับสน (ไม่ได้ให้ผู้ใช้เลือก)
     })
 
 
