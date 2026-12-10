@@ -21,11 +21,28 @@ from pydantic import AfterValidator, BaseModel, BeforeValidator, EmailStr, Field
 from supabase import Client, create_client
 from ultralytics import YOLO
 
-from dashboard import ALERT_ORDER, Meal, build_alerts, local_day, month_summary, target_alerts
-from exercise import ACTIVITIES, MAX_MINUTES, MIN_MINUTES, activity_list, calories_burned
+from dashboard import ALERT_ORDER, Meal, build_alerts, local_day, month_summary, months_range, target_alerts
+from exercise import (
+    COMPENDIUM_PATTERN,
+    DEFAULT_ACTIVITIES,
+    ICONS,
+    KEY_PATTERN,
+    MAX_MET,
+    MAX_MINUTES,
+    MIN_MET_EXCLUSIVE,
+    MIN_MINUTES,
+    Activity,
+    activity_dict,
+    activity_from_row,
+    activity_list,
+    calories_burned,
+    next_custom_key,
+)
 from food_sync import display_name, missing_classes, model_class_names
-from image_quality import ISSUE_TEXT, TOP_CANDIDATES, assess, prediction_status
+from food_gate import NOT_FOOD_TEXT, PERSON_WARN_ISSUE, PERSON_WARN_TEXT, decide, largest_person_area
+from image_quality import CONFIDENT_MIN, ISSUE_TEXT, TOP_CANDIDATES, assess, prediction_status
 from meal_images import BUCKET as MEAL_IMAGE_BUCKET, SIGNED_URL_SECONDS, batches, image_path, signed_url_of, to_jpeg
+from scan_stats import MAX_DAYS as SCAN_STATS_MAX_DAYS, event_row as scan_event_row, summarize as summarize_scans
 from nutrition import (
     KCAL_PER_KG,
     MAX_TARGET_WEEKS,
@@ -118,6 +135,27 @@ model = YOLO(str(Path(__file__).parent / "models" / "yolo-cls.pt"))
 # จึงล็อกให้ประมวลผลทีละรูป
 model_lock = threading.Lock()
 
+MODELS_DIR = Path(__file__).parent / "models"
+# ตัวกรองอาหาร/ไม่ใช่อาหาร (ml/split_food_gate.py + ml/train.py) ไม่มีไฟล์ = ข้ามชั้นนี้
+_gate_path = MODELS_DIR / "food-gate.pt"
+gate_model = YOLO(str(_gate_path)) if _gate_path.exists() else None
+if gate_model is None:
+    logger.warning("ไม่พบ models/food-gate.pt ข้ามการตรวจว่าเป็นอาหารไหม")
+# ตรวจจับคน (COCO) ครั้งแรกที่ใช้ ultralytics ดาวน์โหลด yolo11n.pt มาไว้ใน models/ ให้เอง
+_person_model: YOLO | None = None
+_person_model_failed = False
+
+
+def person_model() -> YOLO | None:
+    global _person_model, _person_model_failed
+    if _person_model is None and not _person_model_failed:
+        try:
+            _person_model = YOLO(str(MODELS_DIR / "yolo11n.pt"))
+        except Exception:
+            _person_model_failed = True
+            logger.exception("โหลดโมเดลตรวจจับคนไม่ได้ ข้ามการตรวจคนในรูป")
+    return _person_model
+
 
 def has_column(table: str, column: str) -> bool:
     try:
@@ -165,6 +203,10 @@ HAS_TARGET_PROGRESS = ColumnCheck("user_profiles", "target_start_weight", "008_t
 HAS_GOAL_SET_AT = ColumnCheck("user_profiles", "goal_set_at", "009_goal_set_at.sql")
 # รูปอาหารของแต่ละมื้อ (migration 010: คอลัมน์ saved_menu.image_path + bucket meal-images)
 HAS_MEAL_IMAGES = ColumnCheck("saved_menu", "image_path", "010_meal_images.sql")
+# สถิติการสแกน (migration 011: ตาราง scan_events) ยังไม่ได้รัน = สแกนได้ปกติ แค่ไม่จดสถิติ
+HAS_SCAN_EVENTS = ColumnCheck("scan_events", "scan_id", "011_scan_events.sql")
+# กิจกรรมออกกำลังกายในฐานข้อมูล (migration 012) ยังไม่ได้รัน = ใช้ 20 กิจกรรมตั้งต้นใน exercise.py
+HAS_ACTIVITIES_TABLE = ColumnCheck("activities", "activity_key", "012_activities.sql")
 
 
 def sync_foods_with_model() -> list[str]:
@@ -379,18 +421,41 @@ class FoodLogRequest(BaseModel):
     meal_type: MealType
     weight: FoodWeight = 300                      # กรัม
     is_manual_weight: bool = False                # true = ผู้ใช้แก้น้ำหนักเอง
+    scan_id: int | None = Field(default=None, gt=0)  # จากผล /api/analyze ใช้นับว่าสแกนแล้วบันทึกจริงไหม
 
 
 class WeightLogRequest(BaseModel):
     weight: Weight
 
 
-ActivityKey = Literal[tuple(ACTIVITIES)]
+ActivityKey = Annotated[str, Field(pattern=KEY_PATTERN)]
+ActivityName = Annotated[str, BeforeValidator(lambda v: v.strip() if isinstance(v, str) else v),
+                         Field(min_length=1, max_length=100)]
+Met = Annotated[float, Field(gt=MIN_MET_EXCLUSIVE, le=MAX_MET), AfterValidator(lambda v: round(v, 1))]
+CompendiumCode = Annotated[str, Field(pattern=COMPENDIUM_PATTERN)]
+IconName = Literal[ICONS]
 
 
 class ExerciseLogRequest(BaseModel):
     activity: ActivityKey                                              # คีย์จาก GET /api/exercise/activities
     minutes: Annotated[int, Field(ge=MIN_MINUTES, le=MAX_MINUTES)]     # ระยะเวลา (นาที)
+
+
+class ActivityCreate(BaseModel):
+    """รหัสกิจกรรม (custom_1, custom_2, ...) ระบบตั้งให้เอง แอดมินกรอกแค่ชื่อ ค่า MET และไอคอน"""
+    name_th: ActivityName
+    met: Met                                           # ค่า MET จาก Compendium
+    compendium_code: CompendiumCode | None = None
+    icon: IconName = "fitness"
+
+
+class ActivityUpdate(BaseModel):
+    """แก้ไขกิจกรรม: ส่งเฉพาะฟิลด์ที่ต้องการแก้ ปิดใช้งาน = is_active false (ไม่มีการลบ)"""
+    name_th: ActivityName | None = None
+    met: Met | None = None
+    compendium_code: CompendiumCode | None = None
+    icon: IconName | None = None
+    is_active: bool | None = None
 
 
 class FoodRequest(BaseModel):
@@ -550,6 +615,37 @@ def admin_only_route(admin_user: dict = Depends(require_admin)):
             "total_foods": count_rows("foods", "food_id"),
         },
     })
+
+
+SCAN_STATS_PAGE = 1000          # Supabase ส่งได้ครั้งละไม่เกิน 1000 แถว
+SCAN_STATS_MAX_ROWS = 50_000
+
+
+@app.get("/api/admin/scan-stats", tags=["แอดมิน"])
+def scan_stats(
+    days: int = Query(default=30, ge=1, le=SCAN_STATS_MAX_DAYS),
+    admin_user: dict = Depends(require_admin),
+):
+    """สถิติการสแกนย้อนหลัง `days` วัน: ไม่ใช่อาหารกี่ครั้ง AI ไม่แน่ใจกี่ครั้ง เมนูไหนสับสนกับเมนูไหน"""
+    if not HAS_SCAN_EVENTS:
+        raise HTTPException(status_code=409, detail="ยังไม่มีตาราง scan_events ให้รัน supabase/migrations/011_scan_events.sql")
+    today = today_local()
+    start, end = utc_bounds(today - timedelta(days=days - 1), today)
+    rows: list[dict] = []
+    while len(rows) < SCAN_STATS_MAX_ROWS:
+        page = supabase.table("scan_events") \
+            .select("scanned_at, status, reason, top1_food, top1_conf, top2_food, top2_conf, saved_menu_id") \
+            .gte("scanned_at", start).lt("scanned_at", end) \
+            .order("scan_id").range(len(rows), len(rows) + SCAN_STATS_PAGE - 1).execute().data
+        rows.extend(page)
+        if len(page) < SCAN_STATS_PAGE:
+            break
+    names_th = {}
+    if HAS_FOOD_NAME_TH:
+        names_th = {r["food_name"]: r["food_name_th"]
+                    for r in supabase.table("foods").select("food_name, food_name_th").execute().data
+                    if r.get("food_name_th")}
+    return ok("สถิติการสแกน", summarize_scans(rows, today, days, LOCAL_TZ, names_th))
 
 
 # ==========================================
@@ -874,12 +970,55 @@ def read_upload_image(file: UploadFile) -> Image.Image:
     return image
 
 
+def record_scan(user_id: int, status_: str, **fields) -> int | None:
+    """จดผลการสแกนลง scan_events คืน scan_id (จดไม่ได้ก็แค่บันทึก log ไม่ทำให้การสแกนล้มเหลว)"""
+    if not HAS_SCAN_EVENTS:
+        return None
+    try:
+        row = scan_event_row(user_id, status_, **fields)
+        return supabase.table("scan_events").insert(row).execute().data[0]["scan_id"]
+    except Exception:
+        logger.exception("จดสถิติการสแกนไม่ได้")
+        return None
+
+
 @app.post("/api/analyze", tags=["อาหาร"])
 def analyze_food(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     image = read_upload_image(file).convert("RGB")
 
     # ตรวจคุณภาพรูปก่อน (เบลอ มืด สว่างจ้า เล็กเกินไป) ยังวิเคราะห์ต่อ แต่แอปจะบอกให้ถ่ายใหม่
     quality = assess(image)
+
+    # ตรวจก่อนว่าเป็นรูปอาหารไหม (กันหน้าคน มือ สิ่งของ) ไม่ใช่อาหาร = ไม่ทายเมนูเลย
+    with model_lock:
+        food_prob = None
+        if gate_model is not None:
+            g = gate_model(image, verbose=False)[0].probs.data
+            food_prob = float(g[next(i for i, n in gate_model.names.items() if n == "food")])
+        boxes = []
+        detector = person_model()
+        if detector is not None:
+            det = detector(image, verbose=False, classes=[0])[0].boxes
+            boxes = [(int(c), float(p), *map(float, xyxy))
+                     for c, p, xyxy in zip(det.cls, det.conf, det.xyxy)]
+    gate = decide(food_prob, largest_person_area(boxes, image.width, image.height))
+    issues = list(quality.issues)
+    if gate.warn_person:
+        issues.append(PERSON_WARN_ISSUE)
+    issue_text = {**ISSUE_TEXT, PERSON_WARN_ISSUE: PERSON_WARN_TEXT}
+    if not gate.is_food:
+        scan_id = record_scan(current_user["user_id"], "not_food", reason=gate.reason,
+                              food_prob=food_prob, issues=issues)
+        return ok(NOT_FOOD_TEXT[gate.reason], {
+            "scan_id": scan_id,
+            "status": "not_food",
+            "reason": gate.reason,               # no_food | person
+            "message": NOT_FOOD_TEXT[gate.reason],
+            "food_prob": None if food_prob is None else round(food_prob, 4),
+            "issues": issues,
+            "issue_messages": [issue_text[i] for i in issues],
+            "candidates": [],
+        })
 
     with model_lock:
         results = model(image, verbose=False)
@@ -914,12 +1053,17 @@ def analyze_food(file: UploadFile = File(...), current_user: dict = Depends(get_
         message = "วิเคราะห์สำเร็จ แต่ไม่พบข้อมูลแคลอรี่ของเมนูนี้ในฐานข้อมูล"
     else:
         message = "วิเคราะห์สำเร็จ"
+    scan_id = record_scan(current_user["user_id"], status_, candidates=candidates,
+                          food_prob=food_prob, issues=issues)
     return ok(message, {
         **best,
+        "scan_id": scan_id,                     # ส่งกลับมาตอนบันทึกมื้อ (POST /api/logs) เพื่อนับว่าสแกนแล้วบันทึกจริง
         "confidence": round(confidence_score, 4),
-        "status": status_,                      # ok | uncertain | bad_image
-        "issues": quality.issues,               # blurry | too_dark | too_bright | too_small
-        "issue_messages": [ISSUE_TEXT[i] for i in quality.issues],
+        "confident": confidence_score >= CONFIDENT_MIN,  # ความมั่นใจถึงเกณฑ์ไหม (แอปใช้ค่านี้ ไม่ต้องเก็บเกณฑ์ซ้ำ)
+        "status": status_,                      # ok | uncertain | bad_image (not_food ตอบไปก่อนหน้านี้)
+        "issues": issues,                       # blurry | too_dark | too_bright | too_small | person
+        "issue_messages": [issue_text[i] for i in issues],
+        "food_prob": None if food_prob is None else round(food_prob, 4),
         "candidates": candidates,               # 3 อันดับแรก ให้ผู้ใช้เลือกได้ทันที
     })
 
@@ -1011,6 +1155,13 @@ def create_food_log(log: FoodLogRequest, current_user: dict = Depends(get_curren
         "total_calories": round(per_100g * log.weight / 100, 2),
     }
     saved = supabase.table("saved_menu").insert(data).execute().data[0]
+    if log.scan_id is not None and HAS_SCAN_EVENTS:
+        try:  # ผูกเฉพาะสแกนของผู้ใช้คนนี้ที่ยังไม่เคยผูก
+            supabase.table("scan_events").update({"saved_menu_id": saved["saved_menu_id"]}) \
+                .eq("scan_id", log.scan_id).eq("user_id", current_user["user_id"]) \
+                .is_("saved_menu_id", "null").execute()
+        except Exception:
+            logger.exception("ผูกสถิติการสแกนกับมื้ออาหารไม่ได้")
     result = supabase.table("saved_menu").select(meal_select()).eq("saved_menu_id", saved["saved_menu_id"]).execute()
     return ok("บันทึกมื้ออาหารสำเร็จ", with_image_urls(result.data)[0])
 
@@ -1097,15 +1248,28 @@ def burned_by_day(rows: list[dict]) -> dict[date, float]:
     return totals
 
 
-def with_activity_name(row: dict) -> dict:
-    activity = ACTIVITIES.get(row["activity"])
-    return {**row, "name_th": activity.name_th if activity else row["activity"]}
+ACTIVITY_COLUMNS = "activity_key, name_th, met, compendium_code, icon, is_active"
+
+
+def load_activities() -> dict[str, Activity]:
+    """กิจกรรมทั้งหมด (รวมที่ปิดใช้งาน) จากตาราง activities ยังไม่มีตาราง = 20 กิจกรรมตั้งต้น"""
+    if not HAS_ACTIVITIES_TABLE:
+        return dict(DEFAULT_ACTIVITIES)
+    rows = supabase.table("activities").select(ACTIVITY_COLUMNS) \
+        .order("sort_order").order("activity_key").execute().data
+    return {r["activity_key"]: activity_from_row(r) for r in rows}
+
+
+def with_activity_name(row: dict, activities: dict[str, Activity]) -> dict:
+    activity = activities.get(row["activity"])
+    return {**row, "name_th": activity.name_th if activity else row["activity"],
+            "icon": activity.icon if activity else "fitness"}
 
 
 @app.get("/api/exercise/activities", tags=["ออกกำลังกาย"])
 def list_activities(current_user: dict = Depends(get_current_user)):
-    """กิจกรรมที่เลือกได้ พร้อมค่า MET (2024 Adult Compendium of Physical Activities)"""
-    return ok("ดึงข้อมูลสำเร็จ", activity_list())
+    """กิจกรรมที่เลือกได้ (เฉพาะที่เปิดใช้งาน) พร้อมค่า MET (2024 Adult Compendium of Physical Activities)"""
+    return ok("ดึงข้อมูลสำเร็จ", activity_list(load_activities()))
 
 
 @app.post("/api/exercise", tags=["ออกกำลังกาย"], status_code=status.HTTP_201_CREATED)
@@ -1114,7 +1278,10 @@ def create_exercise_log(entry: ExerciseLogRequest, current_user: dict = Depends(
     if profile.get("weight") is None:
         raise HTTPException(status_code=400, detail="กรุณากรอกน้ำหนักตัวในข้อมูลส่วนตัวก่อน")
     weight = float(profile["weight"])
-    activity = ACTIVITIES[entry.activity]
+    activities = load_activities()
+    activity = activities.get(entry.activity)
+    if activity is None or not activity.is_active:
+        raise HTTPException(status_code=422, detail="ไม่พบกิจกรรมนี้ หรือกิจกรรมถูกปิดใช้งานแล้ว")
     data = {
         "user_id": current_user["user_id"],
         "activity": activity.key,
@@ -1124,13 +1291,14 @@ def create_exercise_log(entry: ExerciseLogRequest, current_user: dict = Depends(
         "calories_burned": calories_burned(activity.met, weight, entry.minutes),
     }
     saved = supabase.table("exercise_logs").insert(data).execute().data[0]
-    return ok("บันทึกการออกกำลังกายสำเร็จ", with_activity_name(saved))
+    return ok("บันทึกการออกกำลังกายสำเร็จ", with_activity_name(saved, activities))
 
 
 @app.get("/api/exercise/today", tags=["ออกกำลังกาย"])
 def get_today_exercises(current_user: dict = Depends(get_current_user)):
     today = today_local()
-    rows = [with_activity_name(r) for r in fetch_exercises(current_user["user_id"], today, today)]
+    activities = load_activities()
+    rows = [with_activity_name(r, activities) for r in fetch_exercises(current_user["user_id"], today, today)]
     total = round(sum(float(r["calories_burned"] or 0) for r in rows), 2)
     return ok("ดึงข้อมูลสำเร็จ", {"items": rows, "total_burned": total})
 
@@ -1156,13 +1324,15 @@ def requirement_for(profile: dict):
     return requirement_of(profile)
 
 
-def fetch_weights(user_id: int, since: date) -> list[dict]:
-    start, _ = utc_bounds(since, since)
-    return supabase.table("weight_logs").select("weight_log_id, weight, logged_at") \
+def fetch_weights(user_id: int, since: date, until: date | None = None) -> list[dict]:
+    """น้ำหนักตั้งแต่วัน since (ถึงวัน until ถ้ากำหนด) วันตามเวลาไทย"""
+    start, end = utc_bounds(since, until or since)
+    query = supabase.table("weight_logs").select("weight_log_id, weight, logged_at") \
         .eq("user_id", user_id) \
-        .gte("logged_at", start) \
-        .order("logged_at") \
-        .execute().data
+        .gte("logged_at", start)
+    if until is not None:
+        query = query.lt("logged_at", end)
+    return query.order("logged_at").execute().data
 
 
 @app.get("/api/dashboard/summary", tags=["อาหาร"])
@@ -1235,8 +1405,14 @@ def log_weight(entry: WeightLogRequest, current_user: dict = Depends(get_current
 @app.get("/api/weight/history", tags=["ข้อมูลส่วนตัว"])
 def weight_history(
     days: int = Query(default=90, ge=1, le=366),
+    month: str | None = Query(default=None, pattern=r"^\d{4}-(0[1-9]|1[0-2])$",
+                              description="เดือนสุดท้ายของกราฟ YYYY-MM (ไม่ใส่ = ใช้ days ย้อนหลังจากวันนี้)"),
+    span: int = Query(default=1, ge=1, le=12, description="จำนวนเดือนย้อนหลังที่จบที่ month"),
     current_user: dict = Depends(get_current_user),
 ):
+    if month:
+        first, last = months_range(month, span)
+        return ok("ดึงข้อมูลสำเร็จ", fetch_weights(current_user["user_id"], first, last))
     since = today_local() - timedelta(days=days)
     return ok("ดึงข้อมูลสำเร็จ", fetch_weights(current_user["user_id"], since))
 
@@ -1305,6 +1481,69 @@ def update_food(
     if not result.data:
         raise HTTPException(status_code=404, detail=f"ไม่พบเมนูอาหารรหัส {target_food_id}")
     return ok("แก้ไขเมนูอาหารสำเร็จ", result.data[0])
+
+
+# ==========================================
+# API 8.1: จัดการกิจกรรมออกกำลังกาย (แอดมิน) ไม่มีการลบ ใช้ปิดใช้งานแทน
+# ==========================================
+def require_activities_table() -> None:
+    if not HAS_ACTIVITIES_TABLE:
+        raise HTTPException(status_code=409, detail="ยังไม่มีตาราง activities ให้รัน supabase/migrations/012_activities.sql")
+
+
+@app.get("/api/admin/activities", tags=["แอดมิน"])
+def admin_list_activities(admin_user: dict = Depends(require_admin)):
+    """กิจกรรมทั้งหมด รวมที่ปิดใช้งาน (ยังไม่มีตาราง = แสดง 20 กิจกรรมตั้งต้น แต่แก้ไม่ได้)"""
+    return ok("ดึงข้อมูลสำเร็จ", {
+        "items": activity_list(load_activities(), include_inactive=True),
+        "editable": bool(HAS_ACTIVITIES_TABLE),
+    })
+
+
+@app.post("/api/admin/activities", tags=["แอดมิน"], status_code=status.HTTP_201_CREATED)
+def admin_create_activity(activity: ActivityCreate, admin_user: dict = Depends(require_admin)):
+    require_activities_table()
+    existing = supabase.table("activities").select("activity_key, sort_order").execute().data
+    row = {
+        "name_th": activity.name_th,
+        "met": activity.met,
+        "compendium_code": activity.compendium_code,
+        "icon": activity.icon,
+        "sort_order": max((r["sort_order"] for r in existing), default=0) + 10,   # ต่อท้ายรายการ
+    }
+    keys = [r["activity_key"] for r in existing]
+    for _ in range(3):  # แอดมิน 2 คนเพิ่มพร้อมกันอาจได้รหัสซ้ำ: ลองรหัสถัดไป
+        row["activity_key"] = next_custom_key(keys)
+        try:
+            saved = supabase.table("activities").insert(row).execute().data[0]
+            break
+        except APIError as e:
+            if not is_unique_violation(e):
+                raise
+            keys.append(row["activity_key"])
+    else:
+        raise HTTPException(status_code=409, detail="สร้างรหัสกิจกรรมไม่สำเร็จ ลองใหม่อีกครั้ง")
+    return ok("เพิ่มกิจกรรมสำเร็จ", activity_dict(activity_from_row(saved)))
+
+
+@app.put("/api/admin/activities/{activity_key}", tags=["แอดมิน"])
+def admin_update_activity(
+    update: ActivityUpdate,
+    activity_key: str = PathParam(pattern=KEY_PATTERN),
+    admin_user: dict = Depends(require_admin),
+):
+    require_activities_table()
+    # ส่ง compendium_code เป็น null = ลบรหัสออก ฟิลด์อื่นเป็น null ไม่ได้ (ข้าม)
+    changes = {k: v for k, v in update.model_dump(exclude_unset=True).items()
+               if v is not None or k == "compendium_code"}
+    if not changes:
+        raise HTTPException(status_code=400, detail="ไม่มีข้อมูลที่ต้องการแก้ไข")
+    changes["updated_at"] = datetime.now(timezone.utc).isoformat()
+    result = supabase.table("activities").update(changes).eq("activity_key", activity_key).execute()
+    if not result.data:
+        raise HTTPException(status_code=404, detail=f"ไม่พบกิจกรรมรหัส {activity_key}")
+    # ประวัติการออกกำลังกายเก่าไม่เปลี่ยน (เก็บค่า MET และแคลอรี่ของแต่ละครั้งไว้แล้ว)
+    return ok("แก้ไขกิจกรรมสำเร็จ", activity_dict(activity_from_row(result.data[0])))
 
 
 # ==========================================
