@@ -21,6 +21,7 @@ class _MonthScreenState extends State<MonthScreen> {
   late DateTime _month = DateTime(DateTime.now().year, DateTime.now().month);
   Map<String, dynamic>? _summary;
   List<WeightPoint> _weights = [];
+  int _weightSpan = 1; // กราฟน้ำหนัก: 1, 3 หรือ 6 เดือน
   bool _loading = false;
   String? _error;
 
@@ -68,20 +69,38 @@ class _MonthScreenState extends State<MonthScreen> {
     try {
       final api = AppState.instance.api;
       final summary = await api.dashboardSummary(_monthKey);
-      final weights = await api.weightHistory(days: 120);
+      final weights = await _fetchWeights();
       if (!mounted) return;
       setState(() {
         _summary = summary;
-        _weights = [
-          for (final w in weights)
-            if (DateTime.tryParse('${w['logged_at']}') != null)
-              WeightPoint(DateTime.parse('${w['logged_at']}').toLocal(), toDouble(w['weight']) ?? 0),
-        ].where((w) => w.at.year == _month.year && w.at.month == _month.month).toList();
+        _weights = weights;
       });
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     } finally {
       if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  DateTime get _rangeStart => DateTime(_month.year, _month.month - _weightSpan + 1);
+
+  Future<List<WeightPoint>> _fetchWeights() async {
+    final rows = await AppState.instance.api.weightHistory(month: _monthKey, span: _weightSpan);
+    final end = DateTime(_month.year, _month.month + 1);
+    return [
+      for (final w in rows)
+        if (DateTime.tryParse('${w['logged_at']}') != null)
+          WeightPoint(DateTime.parse('${w['logged_at']}').toLocal(), toDouble(w['weight']) ?? 0),
+    ].where((w) => !w.at.isBefore(_rangeStart) && w.at.isBefore(end)).toList();
+  }
+
+  Future<void> _setWeightSpan(int span) async {
+    setState(() => _weightSpan = span);
+    try {
+      final weights = await _fetchWeights();
+      if (mounted) setState(() => _weights = weights);
+    } catch (e) {
+      if (mounted) showSnack(context, 'โหลดน้ำหนักไม่ได้: $e');
     }
   }
 
@@ -101,24 +120,40 @@ class _MonthScreenState extends State<MonthScreen> {
         children: [
           const Text('สรุปรายเดือน', style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800, color: kInk)),
           const SizedBox(height: 6),
-          Row(
-            children: [
-              IconButton(
-                tooltip: 'เดือนก่อน',
-                onPressed: _loading ? null : () => _shift(-1),
-                icon: const Icon(Icons.chevron_left),
-              ),
-              Expanded(
-                child: Text('${_monthNames[_month.month - 1]} ${_month.year + 543}',
-                    textAlign: TextAlign.center,
-                    style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: kInk)),
-              ),
-              IconButton(
-                tooltip: 'เดือนถัดไป',
-                onPressed: (_loading || _isCurrentMonth) ? null : () => _shift(1),
-                icon: const Icon(Icons.chevron_right),
-              ),
-            ],
+          // แถบเลือกเดือน: พื้นเขียวอ่อน ปุ่มลูกศรวงกลมเขียว ให้เห็นชัดว่าย้อนดูเดือนก่อนได้
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+            decoration: BoxDecoration(
+              color: kGreenBg,
+              borderRadius: BorderRadius.circular(18),
+              border: Border.all(color: kGreen.withValues(alpha: 0.35)),
+            ),
+            child: Row(
+              children: [
+                IconButton.filled(
+                  tooltip: 'เดือนก่อน',
+                  style: IconButton.styleFrom(backgroundColor: kGreenDark, foregroundColor: Colors.white),
+                  onPressed: _loading ? null : () => _shift(-1),
+                  icon: const Icon(Icons.chevron_left),
+                ),
+                Expanded(
+                  child: Text('${_monthNames[_month.month - 1]} ${_month.year + 543}',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: kGreenText)),
+                ),
+                IconButton.filled(
+                  tooltip: 'เดือนถัดไป',
+                  style: IconButton.styleFrom(
+                    backgroundColor: kGreenDark,
+                    foregroundColor: Colors.white,
+                    disabledBackgroundColor: kBorder,
+                    disabledForegroundColor: Colors.white,
+                  ),
+                  onPressed: (_loading || _isCurrentMonth) ? null : () => _shift(1),
+                  icon: const Icon(Icons.chevron_right),
+                ),
+              ],
+            ),
           ),
           const SizedBox(height: 8),
           if (_loading && s == null)
@@ -191,8 +226,6 @@ class _MonthScreenState extends State<MonthScreen> {
                 ),
               ],
             ),
-            const SizedBox(height: 6),
-            const Text('พอดี = อยู่ในช่วงเป้า ±10% (ไม่นับวันนี้)', style: TextStyle(fontSize: 11, color: kMuted)),
           ],
         ),
       ),
@@ -265,7 +298,15 @@ class _MonthScreenState extends State<MonthScreen> {
         ),
         const SizedBox(height: 14),
       ],
-      _WeightCard(points: _weights),
+      _WeightCard(
+        points: _weights,
+        month: _month,
+        span: _weightSpan,
+        isCurrentMonth: _isCurrentMonth,
+        target: (AppState.instance.profile?['target_weight'] as num?)?.toDouble(),
+        targetReached: AppState.instance.profile?['target_reached'] == true,
+        onSpanChanged: _setWeightSpan,
+      ),
     ];
   }
 }
@@ -366,57 +407,251 @@ class _RankCard extends StatelessWidget {
   }
 }
 
-class _WeightCard extends StatelessWidget {
-  final List<WeightPoint> points;
-  const _WeightCard({required this.points});
+const _thaiShortMonths = [
+  'ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.',
+];
+
+String _dayMonth(DateTime d) => '${d.day} ${_thaiShortMonths[d.month - 1]}';
+
+/// ข้อความสรุปเหนือกราฟ: น้ำหนักตอนนี้ เปลี่ยนไปเท่าไหร่ และห่างเป้าเท่าไหร่
+class _WeightSummary extends StatelessWidget {
+  final List<WeightPoint> daily;
+  final double? target;
+  final bool targetReached;
+  const _WeightSummary({required this.daily, this.target, this.targetReached = false});
+
+  static const _reachedMarginKg = 0.5; // เท่ากับ REACHED_MARGIN_KG ของ backend
 
   @override
   Widget build(BuildContext context) {
-    if (points.isEmpty) {
-      return const AppCard(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            SectionHeader('น้ำหนักเดือนนี้'),
-            SizedBox(height: 6),
-            Text('เดือนนี้ยังไม่มีการเปลี่ยนน้ำหนัก แก้น้ำหนักได้ที่หน้าโปรไฟล์ → ร่างกายและเป้าหมาย',
-                style: TextStyle(fontSize: 13, color: kMuted, height: 1.5)),
-          ],
-        ),
-      );
+    final now = daily.last.kg;
+    final change = now - daily.first.kg;
+    final String trend;
+    if (daily.length < 2) {
+      trend = '';
+    } else if (change.abs() < 0.05) {
+      trend = ' · เท่าเดิมตั้งแต่ ${_dayMonth(daily.first.at)}';
+    } else {
+      trend = ' · ${change < 0 ? 'ลดลง' : 'เพิ่มขึ้น'} ${change.abs().toStringAsFixed(1)} กก. ตั้งแต่ ${_dayMonth(daily.first.at)}';
     }
-    final first = points.first.kg;
-    final last = points.last.kg;
-    final diff = last - first;
-    final shown = points.length <= 5
-        ? points
-        : [points.first, points[points.length ~/ 4], points[points.length ~/ 2], points[points.length * 3 ~/ 4], points.last];
+    final t = target;
+    final reached = t != null && (targetReached || (now - t).abs() <= _reachedMarginKg);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text.rich(TextSpan(children: [
+          TextSpan(
+              text: 'ตอนนี้ ${now.toStringAsFixed(1)} กก.',
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: kInk)),
+          TextSpan(text: trend, style: const TextStyle(fontSize: 13, color: kMuted)),
+        ])),
+        if (t == null) ...[
+          const SizedBox(height: 2),
+          const Text('ยังไม่ได้ตั้งน้ำหนักเป้าหมาย ตั้งได้ที่หน้าโปรไฟล์ → ร่างกายและเป้าหมาย',
+              style: TextStyle(fontSize: 12, color: kMuted)),
+        ] else ...[
+          const SizedBox(height: 2),
+          Text(
+            reached
+                ? '🎯 ถึงเป้าแล้ว (${fmtKg(t)} กก.)'
+                : '🎯 อีก ${(now - t).abs().toStringAsFixed(1)} กก. ถึงเป้า (${fmtKg(t)} กก.)',
+            style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: reached ? kGreenText : kOrangeText),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// กราฟที่แตะจุดเพื่อดูค่าได้
+class _WeightChart extends StatefulWidget {
+  final List<WeightPoint> points;
+  final DateTime start;
+  final DateTime end;
+  final List<(DateTime, String)> labels;
+  final double? target;
+  final bool weekly; // จุด = ค่าเฉลี่ยรายสัปดาห์
+  const _WeightChart({
+    required this.points,
+    required this.start,
+    required this.end,
+    required this.labels,
+    required this.weekly,
+    this.target,
+  });
+
+  @override
+  State<_WeightChart> createState() => _WeightChartState();
+}
+
+class _WeightChartState extends State<_WeightChart> {
+  int? _selected;
+
+  @override
+  void didUpdateWidget(_WeightChart old) {
+    super.didUpdateWidget(old);
+    if (old.points != widget.points) _selected = null;
+  }
+
+  String _tooltip(WeightPoint p) {
+    if (!widget.weekly) return '${_dayMonth(p.at)} · ${p.kg.toStringAsFixed(1)} กก.';
+    final monday = p.at.subtract(Duration(days: p.at.weekday - 1));
+    final sunday = monday.add(const Duration(days: 6));
+    final range = monday.month == sunday.month
+        ? '${monday.day}–${_dayMonth(sunday)}'
+        : '${_dayMonth(monday)}–${_dayMonth(sunday)}';
+    return 'สัปดาห์ $range · เฉลี่ย ${p.kg.toStringAsFixed(1)} กก.';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, box) {
+        final painter = _WeightChartPainter(
+          points: widget.points,
+          start: widget.start,
+          end: widget.end,
+          labels: widget.labels,
+          target: widget.target,
+          selected: _selected,
+          tooltip: _selected == null ? null : _tooltip(widget.points[_selected!]),
+        );
+        return GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTapDown: (d) {
+            final i = painter.nearestIndex(d.localPosition.dx, box.maxWidth);
+            setState(() => _selected = (i == _selected) ? null : i);
+          },
+          child: SizedBox(height: 190, width: double.infinity, child: CustomPaint(painter: painter)),
+        );
+      },
+    );
+  }
+}
+
+class _WeightCard extends StatelessWidget {
+  final List<WeightPoint> points; // น้ำหนักทุกครั้งในช่วงที่เลือก
+  final DateTime month; // เดือนสุดท้ายของกราฟ
+  final int span; // 1, 3 หรือ 6 เดือน
+  final bool isCurrentMonth;
+  final double? target; // น้ำหนักเป้าหมาย (null = ไม่ได้ตั้ง)
+  final bool targetReached;
+  final ValueChanged<int> onSpanChanged;
+  const _WeightCard({
+    required this.points,
+    required this.month,
+    required this.span,
+    required this.isCurrentMonth,
+    required this.onSpanChanged,
+    this.target,
+    this.targetReached = false,
+  });
+
+  static DateTime _day(DateTime t) => DateTime(t.year, t.month, t.day);
+
+  /// 1 จุดต่อวัน = น้ำหนักล่าสุดของวันนั้น (กรอกหลายครั้งในวันเดียวไม่ทำให้กราฟขึ้นลงถี่)
+  static List<WeightPoint> dailyLast(List<WeightPoint> points) {
+    final sorted = [...points]..sort((a, b) => a.at.compareTo(b.at));
+    final byDay = <DateTime, WeightPoint>{};
+    for (final p in sorted) {
+      byDay[_day(p.at)] = WeightPoint(_day(p.at), p.kg);
+    }
+    return byDay.values.toList();
+  }
+
+  /// 1 จุดต่อสัปดาห์ (จันทร์-อาทิตย์) = ค่าเฉลี่ยของน้ำหนักรายวันในสัปดาห์นั้น วางไว้กลางสัปดาห์
+  static List<WeightPoint> weeklyAverage(List<WeightPoint> daily) {
+    final byWeek = <DateTime, List<double>>{};
+    for (final p in daily) {
+      final monday = p.at.subtract(Duration(days: p.at.weekday - 1));
+      byWeek.putIfAbsent(monday, () => []).add(p.kg);
+    }
+    final weeks = byWeek.keys.toList()..sort();
+    return [
+      for (final w in weeks)
+        WeightPoint(w.add(const Duration(days: 3)), byWeek[w]!.reduce((a, b) => a + b) / byWeek[w]!.length),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final daily = dailyLast(points);
+    final shown = span == 1 ? daily : weeklyAverage(daily);
+    final start = DateTime(month.year, month.month - span + 1);
+    final monthEnd = DateTime(month.year, month.month + 1, 0);
+    // เดือนปัจจุบัน: แกน x ถึงวันนี้ (อย่างน้อย 7 วัน) จุดจะไม่กองอยู่ซ้าย
+    final today = _day(DateTime.now());
+    var end = isCurrentMonth && today.isBefore(monthEnd) ? today : monthEnd;
+    if (end.difference(start).inDays < 7) end = start.add(const Duration(days: 7));
+
+    final labels = <(DateTime, String)>[
+      if (span == 1)
+        for (var d = 1; d <= end.day; d += 7) (DateTime(month.year, month.month, d), _dayMonth(DateTime(month.year, month.month, d)))
+      else
+        for (var i = 0; i < span; i++)
+          (DateTime(start.year, start.month + i), _thaiShortMonths[DateTime(start.year, start.month + i).month - 1]),
+    ];
+
+    final weekly = span > 1;
     return AppCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const SectionHeader('น้ำหนักเดือนนี้'),
-          const SizedBox(height: 4),
-          Text(
-            points.length < 2
-                ? '${last.toStringAsFixed(1)} กก.'
-                : '${last.toStringAsFixed(1)} กก. (${diff >= 0 ? '+' : ''}${diff.toStringAsFixed(1)} จากครั้งแรกของเดือน)',
-            style: const TextStyle(fontSize: 13, color: kMuted),
-          ),
-          if (points.length >= 2) ...[
-            const SizedBox(height: 12),
-            SizedBox(
-              height: 120,
-              width: double.infinity,
-              child: CustomPaint(painter: _LinePainter(points.map((p) => p.kg).toList())),
-            ),
-            const SizedBox(height: 6),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                for (final p in shown) Text('${p.at.day}/${p.at.month}', style: const TextStyle(fontSize: 11, color: kMuted)),
+          SectionHeader(
+            'น้ำหนัก',
+            // ปุ่มเล็กแสดงช่วงที่เลือก กดแล้วค่อยมีรายการให้เลือก
+            trailing: PopupMenuButton<int>(
+              tooltip: 'เลือกช่วงเวลา',
+              initialValue: span,
+              onSelected: onSpanChanged,
+              itemBuilder: (context) => [
+                for (final m in const [1, 3, 6]) PopupMenuItem(value: m, child: Text('$m เดือน')),
               ],
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text('$span เดือน', style: const TextStyle(fontSize: 13, color: kGreenText, fontWeight: FontWeight.w600)),
+                    const Icon(Icons.arrow_drop_down, color: kGreenText, size: 20),
+                  ],
+                ),
+              ),
             ),
+          ),
+          const SizedBox(height: 4),
+          if (daily.isEmpty)
+            Text(
+              span == 1
+                  ? 'เดือนนี้ยังไม่มีการเปลี่ยนน้ำหนัก แก้น้ำหนักได้ที่หน้าโปรไฟล์ → ร่างกายและเป้าหมาย'
+                  : 'ช่วงนี้ยังไม่มีข้อมูลน้ำหนัก',
+              style: const TextStyle(fontSize: 13, color: kMuted, height: 1.5),
+            )
+          else ...[
+            _WeightSummary(daily: daily, target: target, targetReached: targetReached),
+            if (shown.length >= 2) ...[
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(weekly ? 'จุดละ 1 สัปดาห์ (ค่าเฉลี่ย) · แตะจุดเพื่อดูค่า' : 'แตะจุดเพื่อดูค่า',
+                    style: const TextStyle(fontSize: 11, color: kMuted)),
+              ),
+              const SizedBox(height: 10),
+              _WeightChart(points: shown, start: start, end: end, labels: labels, target: target, weekly: weekly),
+            ] else
+              // ข้อมูลยังไม่พอวาดกราฟ: บอกผู้ใช้ว่าต้องมีอะไรเพิ่ม
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: 12),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(color: kSurface, borderRadius: BorderRadius.circular(12)),
+                child: Text(
+                  weekly
+                      ? 'ยังไม่มีกราฟ $span เดือน เพราะน้ำหนักที่บันทึกยังอยู่ในสัปดาห์เดียว '
+                          'ต้องมีอย่างน้อย 2 สัปดาห์ ระหว่างนี้ดูแบบ 1 เดือนได้'
+                      : 'ยังไม่มีกราฟ เพราะเดือนนี้บันทึกน้ำหนักวันเดียว ต้องมีอย่างน้อย 2 วัน',
+                  style: const TextStyle(fontSize: 13, color: kMuted, height: 1.5),
+                ),
+              ),
           ],
         ],
       ),
@@ -424,38 +659,181 @@ class _WeightCard extends StatelessWidget {
   }
 }
 
-class _LinePainter extends CustomPainter {
-  final List<double> values;
-  _LinePainter(this.values);
+/// กราฟน้ำหนัก: แกน x = เวลาจริง (start ถึง end), แกน y = กก. มีเส้นตาราง 3 เส้น
+class _WeightChartPainter extends CustomPainter {
+  final List<WeightPoint> points; // เรียงตามเวลา
+  final DateTime start;
+  final DateTime end;
+  final List<(DateTime, String)> labels; // ป้ายแกน x
+  final double? target;
+  final int? selected; // จุดที่แตะ
+  final String? tooltip; // ข้อความของจุดที่แตะ
+  _WeightChartPainter({
+    required this.points,
+    required this.start,
+    required this.end,
+    required this.labels,
+    this.target,
+    this.selected,
+    this.tooltip,
+  });
+
+  static const _leftGutter = 50.0; // ที่วางตัวเลข "64 กก."
+  static const _rightPad = 14.0; // เว้นขวาให้ป้ายวันที่สุดท้าย
+  static const _bottomGutter = 20.0; // ที่วางป้ายแกน x
+  static const _topPad = 34.0; // ที่วางกล่องค่าของจุดที่แตะ
+  static const _minSpanKg = 4.0; // ช่วงแกน y อย่างน้อย 4 กก. (เปลี่ยนนิดเดียวจะไม่ดูเหมือนกระโดด)
+
+  static const _gridColor = Color(0xFFEDF1F5);
+  static const _axisColor = Color(0xFFCBD5E1);
+
+  /// ช่วงแกน y เป็นเลขจำนวนเต็ม คู่ (ค่ากลางเป็นจำนวนเต็มด้วย) และกว้างอย่างน้อย _minSpanKg
+  (double, double) _range() {
+    final values = [for (final p in points) p.kg, ?target];
+    var lo = values.reduce(math.min);
+    var hi = values.reduce(math.max);
+    if (hi - lo < _minSpanKg) {
+      final mid = (hi + lo) / 2;
+      lo = mid - _minSpanKg / 2;
+      hi = mid + _minSpanKg / 2;
+    }
+    lo = lo.floorToDouble();
+    hi = hi.ceilToDouble();
+    if ((hi - lo) % 2 != 0) hi += 1;
+    return (lo, hi);
+  }
+
+  void _text(Canvas canvas, String text, Offset at,
+      {TextAlign align = TextAlign.left, Color color = kMuted, FontWeight weight = FontWeight.w400}) {
+    final tp = TextPainter(
+      text: TextSpan(text: text, style: TextStyle(fontSize: 11, color: color, fontWeight: weight)),
+      textDirection: TextDirection.ltr,
+    )..layout();
+    final dx = switch (align) {
+      TextAlign.right => at.dx - tp.width,
+      TextAlign.center => at.dx - tp.width / 2,
+      _ => at.dx,
+    };
+    tp.paint(canvas, Offset(dx, at.dy - tp.height / 2));
+  }
+
+  double _xOf(DateTime t, double width) {
+    final totalHours = math.max(1, end.difference(start).inHours);
+    final plotWidth = width - _leftGutter - _rightPad;
+    return _leftGutter + (t.difference(start).inHours / totalHours).clamp(0.0, 1.0) * plotWidth;
+  }
+
+  /// จุดที่ใกล้ตำแหน่งที่แตะที่สุด (แนวนอน)
+  int nearestIndex(double dx, double width) {
+    var best = 0;
+    for (var i = 1; i < points.length; i++) {
+      if ((_xOf(points[i].at, width) - dx).abs() < (_xOf(points[best].at, width) - dx).abs()) best = i;
+    }
+    return best;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
-    if (values.length < 2) return;
-    final lo = values.reduce(math.min) - 0.5;
-    final hi = values.reduce(math.max) + 0.5;
-    Offset at(int i) => Offset(
-          size.width * i / (values.length - 1),
-          size.height - (values[i] - lo) / (hi - lo) * size.height,
-        );
-    final path = Path()..moveTo(at(0).dx, at(0).dy);
-    for (var i = 1; i < values.length; i++) {
-      path.lineTo(at(i).dx, at(i).dy);
+    if (points.length < 2) return;
+    final (lo, hi) = _range();
+    final chart = Rect.fromLTRB(_leftGutter, _topPad, size.width - _rightPad, size.height - _bottomGutter);
+    double yOf(double kg) => chart.bottom - (kg - lo) / (hi - lo) * chart.height;
+    double xOf(DateTime t) => _xOf(t, size.width);
+
+    // แกน y: เส้นตารางจาง 3 เส้น + ตัวเลข กก.
+    final grid = Paint()
+      ..color = _gridColor
+      ..strokeWidth = 1;
+    for (final v in [lo, (lo + hi) / 2, hi]) {
+      final y = yOf(v);
+      canvas.drawLine(Offset(chart.left, y), Offset(chart.right, y), grid);
+      _text(canvas, '${fmtKg(v)} กก.', Offset(chart.left - 6, y), align: TextAlign.right);
+    }
+
+    // แกน x: เส้นฐาน + ป้าย (วันที่ หรือ ชื่อเดือน)
+    canvas.drawLine(
+        Offset(chart.left, chart.bottom),
+        Offset(chart.right, chart.bottom),
+        Paint()
+          ..color = _axisColor
+          ..strokeWidth = 1);
+    for (final (at, text) in labels) {
+      if (at.isAfter(end)) continue;
+      _text(canvas, text, Offset(xOf(at), chart.bottom + 11), align: TextAlign.center);
+    }
+
+    // เส้นประน้ำหนักเป้าหมาย
+    double? targetY;
+    if (target != null) {
+      targetY = yOf(target!);
+      final dash = Paint()
+        ..color = kOrangeText
+        ..strokeWidth = 2;
+      for (var x = chart.left; x < chart.right; x += 10) {
+        canvas.drawLine(Offset(x, targetY), Offset(math.min(x + 5, chart.right), targetY), dash);
+      }
+      _text(canvas, 'เป้า ${fmtKg(target!)} กก.', Offset(chart.left + 4, targetY - 9),
+          color: kOrangeText, weight: FontWeight.w600);
+    }
+
+    // เส้นน้ำหนัก
+    final offsets = [for (final p in points) Offset(xOf(p.at), yOf(p.kg))];
+    final path = Path()..moveTo(offsets.first.dx, offsets.first.dy);
+    for (final o in offsets.skip(1)) {
+      path.lineTo(o.dx, o.dy);
     }
     canvas.drawPath(
       path,
       Paint()
         ..color = kGreenDark
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 3
+        ..strokeWidth = 2.5
         ..strokeJoin = StrokeJoin.round,
     );
     final dot = Paint()..color = kGreenDark;
-    for (var i = 0; i < values.length; i++) {
-      canvas.drawCircle(at(i), 5, Paint()..color = Colors.white);
-      canvas.drawCircle(at(i), 4, dot);
+    final radius = points.length > 40 ? 2.5 : 3.5;
+    for (final o in offsets) {
+      canvas.drawCircle(o, radius + 1, Paint()..color = Colors.white);
+      canvas.drawCircle(o, radius, dot);
+    }
+
+    // ตัวเลขของจุดล่าสุด: ไว้ด้านบน ถ้าจะทับเส้นเป้า (หรือชนขอบบน) ย้ายไปด้านล่าง
+    final lastO = offsets.last;
+    var labelY = lastO.dy - 12;
+    if ((targetY != null && (labelY - targetY).abs() < 9) || labelY < 4) labelY = lastO.dy + 13;
+    final nearRight = lastO.dx > chart.right - 24;
+    if (selected != points.length - 1) {
+      _text(canvas, points.last.kg.toStringAsFixed(1), Offset(nearRight ? lastO.dx + 4 : lastO.dx, labelY),
+          align: nearRight ? TextAlign.right : TextAlign.center, color: kGreenText, weight: FontWeight.w700);
+    }
+
+    // กล่องค่าของจุดที่แตะ
+    final i = selected;
+    if (i != null && i < offsets.length && tooltip != null) {
+      final o = offsets[i];
+      canvas.drawLine(Offset(o.dx, chart.top), Offset(o.dx, chart.bottom),
+          Paint()
+            ..color = _axisColor
+            ..strokeWidth = 1);
+      canvas.drawCircle(o, 6, Paint()..color = kGreenDark);
+      final tp = TextPainter(
+        text: TextSpan(text: tooltip, style: const TextStyle(fontSize: 12, color: Colors.white, fontWeight: FontWeight.w600)),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      final w = tp.width + 16;
+      final h = tp.height + 10;
+      final double left = (o.dx - w / 2).clamp(0.0, math.max(0.0, size.width - w)).toDouble();
+      final box = RRect.fromRectAndRadius(Rect.fromLTWH(left, 2, w, h), const Radius.circular(8));
+      canvas.drawRRect(box, Paint()..color = kInk);
+      tp.paint(canvas, Offset(left + 8, 2 + 5));
     }
   }
 
   @override
-  bool shouldRepaint(_LinePainter old) => old.values != values;
+  bool shouldRepaint(_WeightChartPainter old) =>
+      old.points != points ||
+      old.target != target ||
+      old.start != start ||
+      old.end != end ||
+      old.selected != selected;
 }
